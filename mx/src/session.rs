@@ -20,7 +20,7 @@ use crate::address::{
 use crate::authority::{self, Resolution};
 use crate::quota::{INSUFFICIENT_STORAGE, MAILBOX_FULL, StorageLimits};
 use crate::verdict::{DkimSummary, DmarcSummary};
-use crate::{auth, delivery, limit, spool};
+use crate::{auth, limit, sink, spool};
 use smtp::SmtpSession;
 use spf::SpfResult;
 
@@ -449,7 +449,7 @@ impl UserSession {
     /// Apply the mailbox quota to the recipient `address`, routed to
     /// `mailbox`, whose authority set the quota `authority_quota` (see
     /// [`StorageLimits::quota_for`]): its stored bytes
-    /// ([`delivery::DeliverySink::usage`], on the blocking pool) plus any
+    /// ([`sink::DeliverySink::usage`]) plus any
     /// size declared at MAIL FROM must fit.
     ///
     /// The copies this transaction has already accepted for the same
@@ -477,7 +477,6 @@ impl UserSession {
         authority_quota: Option<u64>,
     ) -> Option<smtp::Control> {
         let quota = self.cfg.storage.quota_for(authority_quota)?;
-        let sink = Arc::clone(&self.cfg.sink);
         let declared = self.txn.as_ref().and_then(|t| t.declared_size);
         let incoming = declared.unwrap_or(0);
         let pending_copies = self.txn.as_ref().map_or(0, |t| {
@@ -487,15 +486,11 @@ impl UserSession {
                 .count()
         }) as u64;
         let pending = pending_copies.saturating_mul(incoming);
-        let lookup = mailbox.to_string();
-        let usage = tokio::task::spawn_blocking(move || sink.usage(&lookup)).await;
-        match usage {
-            Ok(Ok(usage))
-                if crate::quota::has_room(quota, usage.saturating_add(pending), incoming) =>
-            {
+        match self.cfg.sink.usage(mailbox).await {
+            Ok(usage) if crate::quota::has_room(quota, usage.saturating_add(pending), incoming) => {
                 None
             }
-            Ok(Ok(usage)) => {
+            Ok(usage) => {
                 info!(
                     rcpt = %address,
                     mailbox = %mailbox,
@@ -508,12 +503,8 @@ impl UserSession {
                 );
                 Some(smtp::Control::tempfail(MAILBOX_FULL))
             }
-            Ok(Err(e)) => {
-                warn!(rcpt = %address, mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED))
-            }
             Err(e) => {
-                warn!(rcpt = %address, error = %e, "mailbox usage task panicked; refusing temporarily");
+                warn!(rcpt = %address, mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
                 Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED))
             }
         }
@@ -547,19 +538,15 @@ impl UserSession {
         if declared.is_some_and(|declared| received <= declared) {
             return None;
         }
-        let sink = Arc::clone(&self.cfg.sink);
         for (mailbox, quota) in quotas {
             let copies = rcpt_to
                 .iter()
                 .filter(|r| r.mailbox.eq_ignore_ascii_case(mailbox))
                 .count() as u64;
             let others = copies.saturating_sub(1).saturating_mul(received);
-            let lookup = mailbox.clone();
-            let sink = sink.clone();
-            match tokio::task::spawn_blocking(move || sink.usage(&lookup)).await {
-                Ok(Ok(usage))
-                    if crate::quota::has_room(*quota, usage.saturating_add(others), 0) => {}
-                Ok(Ok(usage)) => {
+            match self.cfg.sink.usage(mailbox).await {
+                Ok(usage) if crate::quota::has_room(*quota, usage.saturating_add(others), 0) => {}
+                Ok(usage) => {
                     info!(
                         mailbox = %mailbox,
                         usage_bytes = usage,
@@ -571,12 +558,8 @@ impl UserSession {
                     );
                     return Some(smtp::Control::tempfail(MAILBOX_FULL));
                 }
-                Ok(Err(e)) => {
-                    warn!(mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                    return Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED));
-                }
                 Err(e) => {
-                    warn!(error = %e, "mailbox usage task panicked; refusing temporarily");
+                    warn!(mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
                     return Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED));
                 }
             }
@@ -753,7 +736,19 @@ impl smtp::SmtpSession for UserSession {
         self.clear_envelope();
     }
 
-    #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
+    // `mechanism` and `initial` must be skipped: `initial` holds the
+    // base64 of the client's SASL response (for PLAIN, `\0user\0pass`),
+    // and recording it as a span field would write credentials into every
+    // log line the span covers (AUDIT_20261129 H1). The mechanism is not
+    // sensitive, so it is recorded explicitly.
+    #[instrument(
+        skip(self, mechanism, initial),
+        fields(
+            session = self.session_id.to_string(),
+            peer = self.peer.to_string(),
+            mechanism = mechanism
+        )
+    )]
     async fn auth(&mut self, mechanism: &str, initial: Option<&[u8]>) -> smtp::Control {
         // The MX never takes credentials: AUTH is a submission feature.
         if !self.mode.is_submission() {
@@ -1281,7 +1276,7 @@ pub struct SessionConfig {
     /// Spool backend: every accepted message is written here before the 250.
     pub spool: Arc<dyn spool::SpoolWriter>,
     /// Delivery sink for the fast path and quota usage.
-    pub sink: Arc<dyn delivery::DeliverySink>,
+    pub sink: Arc<dyn sink::DeliverySink>,
     /// Bounds the fast-path deliveries running after their replies were
     /// sent, server-wide. When none is free the fast path is skipped and
     /// the drain delivers the message.
@@ -1735,6 +1730,93 @@ mod tests {
         assert_eq!(s.authenticated, None);
     }
 
+    /// AUDIT_20261129 H1: the AUTH span must never record its arguments.
+    /// `initial` is the base64 of the client's SASL response (`\0user\0pw`
+    /// for PLAIN), and tracing records span fields on every event in the
+    /// span, so before the fix each AUTH command wrote the credentials
+    /// (base64, trivially decodable) into the logs on the success and
+    /// failure paths alike. This captures a real subscriber's output and
+    /// asserts no `initial` field, no base64 token and no password ever
+    /// reaches it; the mechanism stays visible for operators.
+    #[tokio::test]
+    async fn auth_credentials_never_reach_the_logs() {
+        use base64::Engine as _;
+        use std::sync::Mutex;
+
+        /// A `MakeWriter` that collects everything written into one buffer.
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = session_cfg(dir.path());
+        // A distinctive password, so a decoded leak (not only the base64
+        // token) is caught by the assertions below.
+        cfg.auth = Some(Arc::new(
+            auth::AuthConfig::from_credentials(
+                &auth::test_credentials(&[("alice", "hunter2")]),
+                Some("alice=alice@example.test"),
+            )
+            .unwrap(),
+        ));
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        // Thread-local default: `auth` (and the events it emits) run on
+        // this test's current-thread runtime, so the capture sees them.
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        s.tls_active = true;
+        s.mode = ListenerMode::Submission;
+        let token = base64::engine::general_purpose::STANDARD.encode("\0alice\0hunter2");
+        let wrong = base64::engine::general_purpose::STANDARD.encode("\0alice\0hunter3");
+        // Failure then success: both emit events inside the AUTH span.
+        assert_eq!(
+            s.auth("PLAIN", Some(wrong.as_bytes())).await.into_reply(),
+            b"535 5.7.8 Authentication credentials invalid\r\n"
+        );
+        assert_eq!(
+            s.auth("PLAIN", Some(token.as_bytes())).await.into_reply(),
+            b"235 2.7.0 Authentication successful\r\n"
+        );
+        drop(guard);
+
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.is_empty(), "the capture saw no log output");
+        assert!(
+            logged.contains("mechanism"),
+            "the mechanism is still recorded (capture check): {logged}"
+        );
+        assert!(
+            !logged.contains("initial"),
+            "the AUTH span records the SASL response: {logged}"
+        );
+        for secret in [token.as_str(), wrong.as_str(), "hunter2", "hunter3"] {
+            assert!(
+                !logged.contains(secret),
+                "credential material {secret:?} reached the log: {logged}"
+            );
+        }
+    }
+
     /// AUDIT P9: with every password-check slot busy, AUTH is refused with
     /// `454` once [`auth::AUTH_CHECK_WAIT`] passes (time is paused, so the
     /// wait elapses at once), counted as no failure; a freed slot lets the
@@ -2089,7 +2171,7 @@ mod tests {
     #[tokio::test]
     async fn mailbox_quota_defers_only_the_full_recipient() {
         let dir = tempfile::tempdir().unwrap();
-        let sink = delivery::MaildirSink::open(dir.path().join("maildir")).unwrap();
+        let sink = sink::MaildirSink::open(dir.path().join("maildir")).unwrap();
         let rcpt = |a: &str| spool::SpoolRcpt {
             address: a.into(),
             mailbox: a.into(),
@@ -2097,10 +2179,9 @@ mod tests {
             public_key: None,
             key_generation: None,
         };
-        use delivery::DeliverySink as _;
-        sink.deliver(&rcpt("a@small.example"), "q-1", &[b'x'; 100])
+        sink.deliver_blocking(&rcpt("a@small.example"), "q-1", &[b'x'; 100])
             .unwrap();
-        sink.deliver(&rcpt("b@small.example"), "q-1", &[b'x'; 50])
+        sink.deliver_blocking(&rcpt("b@small.example"), "q-1", &[b'x'; 50])
             .unwrap();
         let cfg = SessionConfig {
             sink: Arc::new(sink),
@@ -2151,7 +2232,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let sink = delivery::MaildirSink::open(dir.path().join("maildir")).unwrap();
+        let sink = sink::MaildirSink::open(dir.path().join("maildir")).unwrap();
         let cfg = SessionConfig {
             authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
             sink: Arc::new(sink),
@@ -2223,7 +2304,7 @@ mod tests {
         )
         .unwrap();
         let maildir = dir.path().join("maildir");
-        let sink = delivery::MaildirSink::open(&maildir).unwrap();
+        let sink = sink::MaildirSink::open(&maildir).unwrap();
         let quota = 5_000;
         let cfg = SessionConfig {
             authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
@@ -2408,8 +2489,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let sink = delivery::MaildirSink::open(dir.path().join("maildir")).unwrap();
-        use delivery::DeliverySink as _;
+        let sink = sink::MaildirSink::open(dir.path().join("maildir")).unwrap();
         for a in ["roomy@q.example", "open@q.example", "std@q.example"] {
             let rcpt = spool::SpoolRcpt {
                 address: a.into(),
@@ -2418,7 +2498,7 @@ mod tests {
                 public_key: None,
                 key_generation: None,
             };
-            sink.deliver(&rcpt, "q-1", &[b'x'; 2000]).unwrap();
+            sink.deliver_blocking(&rcpt, "q-1", &[b'x'; 2000]).unwrap();
         }
         let cfg = SessionConfig {
             authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
@@ -3045,7 +3125,7 @@ mod tests {
         cfg.max_data = max_data;
         cfg.authority = Arc::new(authority::FileAuthority::open(&path).unwrap());
         cfg.dns = spawn_nxdomain_resolver().await;
-        cfg.sink = Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
+        cfg.sink = Arc::new(sink::MaildirSink::open(dir.path().join("maildir")).unwrap());
         cfg.storage = Arc::new(crate::quota::StorageLimits {
             mailbox_quota: Some(max_data as u64),
             ..crate::quota::StorageLimits::unlimited()

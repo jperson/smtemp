@@ -933,7 +933,7 @@ mod tests {
     use crate::tls::tls_acceptor_from_pem;
     use mx::session::*;
     use mx::testutil::*;
-    use mx::{auth, authority, delivery, spool};
+    use mx::{auth, authority, sink, spool};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt as _, BufReader};
@@ -952,7 +952,7 @@ mod tests {
         auth: Option<Arc<auth::AuthConfig>>,
         local_domains: Option<Vec<String>>,
         spool: Option<Arc<dyn spool::SpoolWriter>>,
-        sink: Option<Arc<dyn delivery::DeliverySink>>,
+        sink: Option<Arc<dyn sink::DeliverySink>>,
         authority: Option<Arc<dyn authority::RecipientResolver>>,
     ) -> std::net::SocketAddr {
         spawn_server_in(
@@ -974,7 +974,7 @@ mod tests {
         auth: Option<Arc<auth::AuthConfig>>,
         local_domains: Option<Vec<String>>,
         spool: Option<Arc<dyn spool::SpoolWriter>>,
-        sink: Option<Arc<dyn delivery::DeliverySink>>,
+        sink: Option<Arc<dyn sink::DeliverySink>>,
         authority: Option<Arc<dyn authority::RecipientResolver>>,
     ) -> std::net::SocketAddr {
         let authority: Arc<dyn authority::RecipientResolver> = match authority {
@@ -1822,8 +1822,8 @@ mod tests {
         .unwrap();
         let spool: Arc<dyn spool::SpoolWriter> =
             Arc::new(spool::DiskSpool::open(dir.path().join("spool"), None).unwrap());
-        let sink: Arc<dyn delivery::DeliverySink> =
-            Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
+        let sink: Arc<dyn sink::DeliverySink> =
+            Arc::new(sink::MaildirSink::open(dir.path().join("maildir")).unwrap());
         let authority = Arc::new(authority::FileAuthority::open(&authority_path).unwrap());
         let addr = spawn_server(None, None, None, Some(spool), Some(sink), Some(authority)).await;
 
@@ -2134,8 +2134,8 @@ mod tests {
         .unwrap();
         let spool: Arc<dyn spool::SpoolWriter> =
             Arc::new(spool::DiskSpool::open(dir.path().join("spool"), None).unwrap());
-        let sink: Arc<dyn delivery::DeliverySink> =
-            Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
+        let sink: Arc<dyn sink::DeliverySink> =
+            Arc::new(sink::MaildirSink::open(dir.path().join("maildir")).unwrap());
         let addr = spawn_server_in(
             ListenerMode::Submission,
             Some(acceptor),
@@ -2224,24 +2224,21 @@ mod tests {
         assert_eq!(delivered, 0, "refused message must not be delivered");
     }
 
-    /// AUDIT_20261126D A1 (Low): a delivered message keeps the sender's
-    /// `Return-Path:` alongside the one this server adds, because
-    /// `strip_forged_verdicts` removes only the verdict headers it names
-    /// (`Authentication-Results:` for our authserv-id and
-    /// `X-Display-Name-Warning:`). RFC 5322 §3.6.3 makes the final delivery
-    /// agent responsible for removing any existing `Return-Path:` before
-    /// adding its own, so the copy we hand the user — and the copy the drain
-    /// sends to another MX — carries two, the lower one naming whatever
-    /// address the sender chose. This pins the current behaviour: it fails
-    /// once the trace-header step drops the inbound `Return-Path:` (then the
-    /// assertion must become a count of 1, naming the envelope sender).
+    /// AUDIT_20261126D A1, fixed 2026-11-29: a delivered message carries
+    /// exactly one `Return-Path:`, the one this server derives from the
+    /// envelope sender. RFC 5322 §3.6.3 makes the final delivery agent
+    /// remove any existing `Return-Path:` before adding its own, so
+    /// `strip_forged_verdicts` now drops sender-supplied copies (including
+    /// the obsolete `Return-Path :` spelling and folded continuations), and
+    /// a later relay or auto-responder cannot be told a different
+    /// envelope sender than the one SMTP authenticated.
     #[tokio::test]
-    async fn a_sender_return_path_survives_alongside_ours() {
+    async fn a_sender_return_path_is_replaced_by_ours() {
         let dir = tempfile::tempdir().unwrap();
         let spool: Arc<dyn spool::SpoolWriter> =
             Arc::new(spool::DiskSpool::open(dir.path().join("spool"), None).unwrap());
-        let sink: Arc<dyn delivery::DeliverySink> =
-            Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
+        let sink: Arc<dyn sink::DeliverySink> =
+            Arc::new(sink::MaildirSink::open(dir.path().join("maildir")).unwrap());
         let addr = spawn_server(None, None, None, Some(spool), Some(sink), None).await;
 
         let tcp = TestTcpStream::connect(addr).await.unwrap();
@@ -2276,15 +2273,15 @@ mod tests {
         let names = wait_for_files(&inbox, 1).await;
         assert_eq!(names.len(), 1, "bob's inbox: {names:?}");
         let text = String::from_utf8(std::fs::read(inbox.join(&names[0])).unwrap()).unwrap();
-        // Ours is first (the one an RFC 5322 reader takes), and the claimed
-        // one is still in the block below it.
+        // Exactly one, ours, naming the envelope sender; the claimed one
+        // is gone.
         assert_eq!(
             text.matches("Return-Path:").count(),
-            2,
-            "both Return-Path fields are delivered: {text}"
+            1,
+            "exactly one Return-Path is delivered: {text}"
         );
         assert!(text.starts_with("Return-Path: <actual@spfless-domain-xyz.test>"));
-        assert!(text.contains("Return-Path: <claimed@bigbank.example>"));
+        assert!(!text.contains("claimed@bigbank.example"));
     }
 
     /// The AR strip is exact on the authserv-id: a `Return-Path`-style
@@ -2296,8 +2293,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let spool: Arc<dyn spool::SpoolWriter> =
             Arc::new(spool::DiskSpool::open(dir.path().join("spool"), None).unwrap());
-        let sink: Arc<dyn delivery::DeliverySink> =
-            Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
+        let sink: Arc<dyn sink::DeliverySink> =
+            Arc::new(sink::MaildirSink::open(dir.path().join("maildir")).unwrap());
         let addr = spawn_server(None, None, None, Some(spool), Some(sink), None).await;
 
         let tcp = TestTcpStream::connect(addr).await.unwrap();

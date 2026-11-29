@@ -1626,3 +1626,308 @@ DEPLOYMENT.md checklist and sign-off, an independent external review),
 P5 (availability/restore), P6 (per-domain storage totals or sized
 filesystems), P7 (permanent-rejection policy and alerting) and P8
 (IPv4-only until IPv6 readiness).
+
+---
+
+# AUDIT.md — Round-10 Security Audit (2026-11-29, final go-live review)
+
+**Question asked:** final security audit before public go-live — review the
+docs, code and tests, run the suite, run the server locally, append the
+findings here, and add regression tests for everything found.
+
+**Tree reviewed:** the working tree on top of `HEAD dd81fd3`
+("refactoring"): the committed refactor (`2bd5de3..dd81fd3`) plus the
+**uncommitted** `mx` module split (staged) and the CI/documentation updates
+(unstaged). This is the tree that was tested, probed and fuzzed below. It
+is **not** a recorded commit, which matters for the go-live checklist
+(R10.7).
+
+**Method.**
+
+- Read `README.md`, `DESIGN.md`, `PLAN.md`, `DEPLOYMENT.md`,
+  `docs/reviews/REFACTOR.md` and all nine prior audit rounds end to end.
+- `cargo test --workspace --no-fail-fast` → **389 passed, 0 failed,
+  1 ignored** (the `#[ignore]`d live-DKIM-key test).
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --
+  -D warnings`, `cargo clippy -p mailparse --all-targets --all-features --
+  -D warnings`, `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps
+  --all-features` and `cargo audit --deny warnings` are all clean after
+  this round's fixes.
+- Built the **release binary from this tree** and ran it with a strict
+  authority file (reject / catch-all / grace modes), a real DoT resolver,
+  a TLS certificate and a submission listener with argon2id credentials
+  and grants; probed over TCP and STARTTLS (relay, probing budgets,
+  path-traversal local-parts, AUTH policy, grants, trace headers,
+  `Return-Path`, STARTTLS state reset, authority hot reload, SIGHUP
+  credential reload/revocation). Every live claim below was produced by
+  that binary.
+- Ran all six fuzz targets for 30 s each with ASan/debug assertions on the
+  fixed tree: **2,232,003 executions, no crash, no hang** (R10.6).
+- Reviewed the refactor's moved and new code for behavioural drift; the
+  in-tree tests plus the live probes found no regression (R10.3).
+
+**Bottom line.** The refactor is behaviour-preserving as far as this round
+can tell, and every prior-round fix is still present and green. One
+**new High finding** (R10-H1) was found and fixed: AUTH credentials were
+being written to the logs (base64 of `\0user\0password`) on every AUTH
+command, on every listener, TLS or not — missed by all nine prior rounds.
+The dependency audit was also red on a brand-new advisory (R10-H2), now
+cleared by upgrading `ed25519-dalek`. Three small accepted items from
+Round 8's maintenance list (A1 duplicate `Return-Path:`, P14
+`catch-all-mailbox` validation, W2 `O_NOFOLLOW`) are fixed with tests.
+With the fixes committed and CI green, the **code-level gates for a
+limited, submission-off pilot are met**; the remaining go/no-go items are
+operational and unchanged (R10.7).
+
+## R10.1 Findings
+
+| ID | Sev | Where | Finding | State |
+|----|-----|-------|---------|-------|
+| **R10-H1** | **High** (submission; Low on the MX) | `mx/src/session.rs` (`auth`'s `#[instrument]`) | **AUTH credentials were written to the logs.** `initial` — the base64 SASL response, `\0user\0password` for PLAIN — was recorded as a span field, so `[AUTH - START]` and every event inside the span carried decodable credentials. The span is created before the mode/TLS checks, so this happened on port 25 and over plaintext too. | ✅ **FIXED** + regression test |
+| **R10-H2** | Medium (release gate: High) | `Cargo.lock`: `curve25519-dalek 4.1.3` via `ed25519-dalek 2.2.0` | New advisory **RUSTSEC-2026-0620** (AVX-512 scalar-multiplication bug). Not reachable on the pinned stable 1.100.0 toolchain (the AVX-512 backend needs the `nightly` cfg in 4.x), but `cargo audit --deny warnings` — the release gate — was red. | ✅ **FIXED**: `ed25519-dalek 3.0.0` / `curve25519-dalek 5.1.0` |
+| **R10-M1** | Low (spoofing) | `mx/src/headers.rs`, `mx/src/trace.rs` | **A1 (open since Round 4):** a sender-supplied `Return-Path:` survived delivery alongside ours, so a downstream forwarder or auto-responder that reads the last one could be shown a different envelope sender than SMTP authenticated. | ✅ **FIXED** + tests |
+| **R10-L1** | Low | `mx/src/authority/file.rs` | **P14:** `catch-all-mailbox` was not validated at load. A typo'd inbox made the domain accept mail at RCPT (`250`) that the sink could never write, so it was retried for 5 days and dead-lettered. | ✅ **FIXED** + test |
+| **R10-L2** | Low | `mx/src/fsutil.rs` | **W2:** staging files (`write_durable`) were created without `O_NOFOLLOW`, so a symlink planted in a spool/maildir staging name would be followed. | ✅ **FIXED** + test |
+| **R10-N1** | Info | `README.md` | The stray `claude --resume …` line (flagged in Rounds 4–9; REFACTOR H2 marks it done) was still there, and the new fuzzing command was unfenced with a broken `\`-joined shell line. | ✅ **FIXED** |
+
+## R10.2 Details
+
+### R10-H1 (High, fixed) — AUTH credentials in the logs
+
+`UserSession::auth` is instrumented with
+`#[instrument(skip(self), fields(session = …, peer = …))]`. `tracing`'s
+`instrument` macro records every argument that is not skipped, so the span
+carried `mechanism` **and `initial`**. For `AUTH PLAIN`, `initial` is the
+base64 of `\0user\0password`; for `AUTH LOGIN <user>` it is the base64 of
+the user name. The bunyan formatter emits the span fields on the
+`[AUTH - START]` line and on every event inside the span, so a live probe
+produced (from `server4.log`, before the fix):
+
+```json
+{"msg":"[AUTH - START]","mechanism":"PLAIN","initial":"Some([65, 71, 74, 118, ...])"}
+```
+
+Those bytes decode to `\0bob\0hunter2`. The failure event
+(`authentication failed`) carried the same field, and because the span is
+created before the mode and TLS checks, the leak happened on **port 25**
+and over **plaintext** as well: any client that tries AUTH on the MX — a
+common misconfiguration — writes its credentials to the log even though
+the command is refused with `502`/`538`. This directly contradicted the
+"Never log the password" comment in `verify_credentials` and the
+README's "message bodies never logged" promise.
+
+The bug predates the refactor (present in `53be105`, and before), and
+nine prior rounds missed it because they probed AUTH *replies* and rate
+limits, never the log fields the instrumented span records.
+
+**Fix:** `skip(self, mechanism, initial)` and record only the
+non-sensitive `mechanism`. The regression test
+`session::tests::auth_credentials_never_reach_the_logs` installs a
+capturing subscriber, drives the failure and success paths with a
+distinctive password, and asserts no `initial` field, no base64 token and
+no plaintext password reaches the output; it was verified to **fail**
+against the old attribute (the capture contains
+`initial=Some([...])`) and pass after the fix. Live re-probe: the
+`[AUTH - START]` line now carries `mechanism` only and neither the token
+nor the password appears anywhere in the log.
+
+### R10-H2 (Medium, fixed) — `cargo audit` red on RUSTSEC-2026-0620
+
+`cargo audit --deny warnings` failed with:
+
+```
+Crate: curve25519-dalek   Version: 4.1.3
+Title: Scalar Multiplication Arithmetic Bug in AVX-512 Backend
+ID:    RUSTSEC-2026-0620   Patched: >=5.1.0
+```
+
+Reachability: `curve25519-dalek` 4.x selects the AVX-512 backend only
+when compiled by a **nightly** rustc (`build.rs` sets the `nightly` cfg
+only for `Channel::Nightly`) on a CPU with `avx512ifma`+`avx512vl`. The
+toolchain is pinned to stable **1.100.0** in `rust-toolchain.toml` and
+CI (`dtolnay/rust-toolchain@stable`), so the affected code is not
+compiled in. The advisory's own worst case for `ed25519-dalek` is a
+*valid* signature appearing invalid (verification refusal), not a
+forgery. It is therefore not exploitable in the shipped build — but the
+release gate is `cargo audit --deny warnings`, and a red gate blocks
+DEPLOYMENT P1.
+
+**Fix (chosen over an accepted-risk entry):** upgrade
+`ed25519-dalek` 2.2.0 → **3.0.0** (`curve25519-dalek` 5.1.0, patched).
+The DKIM verifier only needs verification, so the `rand_core` feature was
+dropped and the two test key generations now use
+`SigningKey::from_bytes(&[7u8; 32])`, avoiding the `rand_core` 0.6/0.9
+split with `rsa`. `ed25519_dalek::Verifier` (which is `signature` 3.x,
+while `rsa` re-exports 2.x) is imported explicitly in
+`dkim/src/verify.rs`. Both workspace lockfiles were regenerated. The
+Ed25519 end-to-end and RFC 8463 tests pass; `cargo audit` is clean.
+
+### R10-M1 (Low, fixed) — duplicate `Return-Path:` (A1)
+
+`strip_forged_verdicts` removed forged `Authentication-Results:` (our
+authserv-id) and `X-Display-Name-Warning:`, but not `Return-Path:`, and
+`with_trace_headers` then prepends ours — so the delivered copy carried
+two, the lower one naming whatever the sender chose (verified live in
+Rounds 5 and 9). RFC 5322 §3.6.3 makes the program that adds
+`Return-Path:` remove the existing ones first.
+
+**Fix:** `return-path` joins `OUR_VERDICT_HEADERS` (so the obsolete
+`Return-Path :` spelling and folded continuation lines cannot smuggle it),
+and `is_forged_verdict` strips every `Return-Path:` field.
+`headers::tests::forged_verdicts_are_stripped` and
+`folded_lines_cannot_carry_verdicts` cover it, and the old
+characterization test in `mailserv` is now
+`a_sender_return_path_is_replaced_by_ours`, asserting exactly one field
+naming the envelope sender. Live probe: both the authenticated
+submission and an unauthenticated MX message delivered exactly one
+`Return-Path:`; the claimed one is gone.
+
+### R10-L1 (Low, fixed) — `catch-all-mailbox` not validated at load (P14)
+
+`DomainPolicy::CatchAll` stored the configured mailbox without checking
+that the delivery sink could write it. An inbox such as `admin` (no `@`)
+or `../evil@x` loaded fine, and the domain then accepted mail at RCPT
+that could only fail delivery, be retried for five days and be
+dead-lettered — accepted-mail loss caused by a config typo.
+
+**Fix:** `check_catch_all_mailbox` applies the RCPT-path local-part rules
+(`address::unsafe_local_part`), rejects address-literal/implausible
+domains (`valid_helo`, no `[`), and enforces the sink's 128-byte domain
+limit. A bad publish is a startup error / reload rejection; the last good
+snapshot keeps serving. `malformed_catch_all_mailbox_is_rejected` covers
+the safe forms and eight unsafe ones; live, `../evil@x.test` produced
+`Error: domain catch.test: catch-all-mailbox "../evil@x.test" has an
+unusable local-part (dot-run in local-part)` before any bind.
+
+### R10-L2 (Low, fixed) — staging files without `O_NOFOLLOW` (W2)
+
+`create_private_file` (used by `write_durable` for the spool, the
+attempts sidecar and the maildir `tmp/` staging) now opens with
+`O_NOFOLLOW` on Unix. A symlink at a staging path is refused with
+`ELOOP` instead of being followed. `private_file_creation_does_not_follow_symlinks`
+pins it.
+
+## R10.3 Refactor review (no regression found)
+
+The reviewed tree differs from `HEAD dd81fd3` by the uncommitted split of
+`mx` into `authority/{file,fixed}.rs`, `spool/disk.rs`,
+`sink/{maildir,routing}.rs`, `drain.rs` and `trace.rs`, the async
+`DeliverySink` (boxed `Send` futures; `MaildirSink` runs its file work on
+the blocking pool), `RoutingSink`, and the CI additions for
+`mailparse --all-features`. Reviewed for behavioural drift:
+
+- The async-sink conversion of `check_mailbox_quota` /
+  `recheck_quotas_for_size` preserves the same fail-closed mapping
+  (`usage` error → `451`; over quota → `452`), and the fast path and
+  drain still share the idempotent `{queue_id}.{tag}.eml` commit.
+- `spool/disk.rs` still validates queue IDs (`[0-9a-f.]` only) and keeps
+  metadata-last commit + directory fsync; `drain.rs` keeps the 1 min → 1 h
+  backoff, the 5-day lifetime and dead-letter layout.
+- `sink/maildir.rs::split_recipient` still re-validates both path
+  components; `RoutingSink` routes `deliver` and `usage` through the same
+  sink, so a copy and its quota check cannot split.
+- The new hand-written DNS header codec and the `dkim`/`spf`/`mailparse`
+  splits build and pass their tests; the fuzz targets (updated for
+  `mx::headers`) run clean.
+
+No behavioural regression was found. The refactor is currently
+**uncommitted**; committing it (with this round's fixes) is required
+before building the release (R10.7 P1).
+
+## R10.4 Live gates re-verified (all produced by this round's binary)
+
+| Gate | Probe | Result |
+|---|---|---|
+| AUTH never on the MX | `AUTH PLAIN` on 4525 | `502 5.5.1`, not advertised |
+| AUTH needs TLS | plaintext `AUTH` on 4526 | `538 5.7.11`; plaintext `MAIL` `530 5.7.0` |
+| AUTH credentials not logged | submission AUTH, then search the log | `[AUTH - START]` has `mechanism` only; token/password absent (R10-H1) |
+| AUTH budgets | 4 wrong passwords | `535` ×3, then `454` |
+| Credential reload/revocation | append + `SIGHUP`, then remove + `SIGHUP` | added login `235`, removed login `535` |
+| Grants bind envelope and headers | ungranted `MAIL FROM`, `From:`, `Sender:` | `553` / `550` / `550` |
+| Relay closed | `RCPT TO:<someone@foreign.test>` | `550 5.7.1` |
+| Unknown recipient uniform | `RCPT TO:<nobody@hosted.test>` | `550 5.1.1` |
+| Path traversal local-parts | `../`, `/`, `.`-run, `%2f` | refused at RCPT (`553`/`550`) |
+| Smuggling | bare-LF `.` line, bare CR in headers, RSET/QUIT in DATA | dot-stuffed/rejected; `550 5.6.0` for bare CR |
+| `Return-Path` | forged field in DATA | exactly one, the envelope sender (R10-M1) |
+| Verdict strip | forged `Authentication-Results`/`X-Display-Name-Warning`, folded | removed; foreign authserv-id kept |
+| Display-name claim | `"ceo@victim-bank.test" <attacker@…>` | warning header added, delivered |
+| STARTTLS | upgrade and post-TLS state | pre-TLS HELO/envelope discarded; no re-advertise |
+| Authority hot reload | atomic publish of a new mailbox | accepted within ~1 s, no restart |
+| Catch-all validation | malformed `catch-all-mailbox` | startup error before bind (R10-L1) |
+| W1/P4 | `--port 25` without authority / unprivileged fallback | startup error / WARN `static per-address fallback … testing only` |
+| Storage modes | `stat` spool, `new/`, delivered `.eml` | `700` / `600` |
+
+## R10.5 Prior rounds re-verified
+
+Every fixed finding's code and test is still present and green: F1
+refusal-drain buffer, F2 `CONNECTION_MAX_TRACKED`, F3
+`deny_unknown_fields`, F4 SPF tab separator, F5 `--domain` validation,
+G1 sender-family grants (with H1's `HashSet` linearisation), W1/P4
+privileged-port refusal, P9 busy-slot `454`. A1 is now fixed (R10-M1).
+Still open and accurately documented (no new information this round):
+P10 DNS cache bounded by count not bytes, P12 case-sensitive DNS question
+echo, P13 no TLS hot reload, and the operational P3/P5/P6/P7/P8 items.
+
+## R10.6 Tests added and fuzzing
+
+| Test | Finding | Location |
+|---|---|---|
+| `auth_credentials_never_reach_the_logs` | R10-H1 | `mx/src/session.rs` |
+| `forged_verdicts_are_stripped` (extended), `folded_lines_cannot_carry_verdicts` (extended) | R10-M1 | `mx/src/headers.rs` |
+| `a_sender_return_path_is_replaced_by_ours` (replaces the old characterization) | R10-M1 | `mailserv/src/server.rs` |
+| `malformed_catch_all_mailbox_is_rejected` | R10-L1 | `mx/src/authority/file.rs` |
+| `private_file_creation_does_not_follow_symlinks` | R10-L2 | `mx/src/fsutil.rs` |
+| Ed25519 DKIM tests still pass through the upgraded crate | R10-H2 | `dkim/src/lib.rs` (existing) |
+
+All six fuzz targets were rebuilt on the fixed tree and run for 30 s each:
+`smtp_session` 53 086, `headers` 24 328, `dkim_tags` 251 476, `spf_record`
+415 294, `dmarc_record` 773 761, `dns_message` 714 058 — **2 232 003
+executions, no crash, no hang**.
+
+## R10.7 Go / no-go
+
+**Code-level: go for a limited, monitored, submission-off pilot, once
+these fixes are committed and CI is green.** All prior blockers that are
+code are closed; the three remaining maintenance items from R8
+(`return-path`, `catch-all`, `O_NOFOLLOW`) are closed too.
+
+Operational items unchanged from Rounds 8–9, all of which still stand
+between this tree and general production:
+
+1. **P1 — recorded commit + green CI.** The reviewed tree (including the
+   refactor and this round's fixes) is uncommitted. Commit it, confirm
+   `.github/workflows/ci.yml` is green on that commit, and hash the
+   release built from it. This is now the single code-side gate.
+2. **P2 — execute DEPLOYMENT.md Phases A–H and the §4 sign-off.**
+3. **P3 — independent external review.** Ten internal rounds are still
+   not one; keep this on the schedule.
+4. **P5/P6 — availability and storage.** Test the restore runbook inside
+   the sender retry window; size and alert the filesystem for the
+   soft-quota model (no per-domain totals).
+5. **P7 — permanent-rejection policy.** SPF PermError and DMARC
+   `p=reject` are permanent `550`s; decide the policy and alert on them.
+6. **P8 — IPv4-only** until IPv6 per-IP limits are actually deployed
+   (no AAAA).
+7. **R8.4.6 — AUTH-path sign-off** before enabling any submission port;
+   R10-H1 is fixed, and the credential-logging check should be part of
+   that sign-off.
+
+## R10.8 Notes for the team
+
+- Process lesson (R10-H1): audit the **log fields**, not just the
+  protocol replies. Instrumented functions record their arguments by
+  default (`#[instrument(skip(...))]` must name every sensitive one).
+  The regression test installs a real capturing subscriber, which is the
+  pattern to reuse for anything else that touches credentials.
+- Dependency hygiene (R10-H2): a newly published advisory can turn the
+  release gate red with no code change; the weekly scheduled audit did
+  its job. The upgrade also removes a `rand_core` 0.6 transitive skew
+  from the Ed25519 test path.
+- The reviewed tree is uncommitted; this document and the tests above
+  should go into the same commit as the refactor.
+- Live-probe artifacts (authority files, certificates, probe scripts,
+  logs) were kept under `/tmp/audit10/`; all servers were stopped after
+  the round. This round changed `mx/src/{session,headers,fsutil}.rs`,
+  `mx/src/authority/file.rs`, `mx/Cargo.toml`, `dkim/Cargo.toml`,
+  `dkim/src/{lib,verify}.rs`, `mailserv/src/server.rs` (test),
+  `Cargo.lock`, `fuzz/Cargo.lock` and `README.md`.

@@ -21,7 +21,7 @@ use crate::headers::{
 };
 use crate::quota::INSUFFICIENT_STORAGE;
 use crate::verdict::{DkimSummary, DmarcSummary};
-use crate::{delivery, spool};
+use crate::{sink, spool, trace};
 
 /// The spool write failed: refuse temporarily, so the sender retries.
 const QUEUEING_FAILED: &[u8] = b"451 4.3.0 Error: queueing failed, try again later\r\n";
@@ -369,8 +369,7 @@ impl UserSession {
         // drain alike).
         // Our verdict headers go on top; a sender's forged copies of
         // them (claiming this server's authserv-id) are removed first.
-        let message =
-            delivery::with_trace_headers(&meta, &strip_forged_verdicts(&raw, &self.domain));
+        let message = trace::with_trace_headers(&meta, &strip_forged_verdicts(&raw, &self.domain));
         // Only the final message is needed from here on: holding the
         // received copy too would double this session's memory while
         // the spool writes.
@@ -380,10 +379,10 @@ impl UserSession {
         let write = tokio::task::spawn_blocking(move || write_spool.write(meta, message));
         // What the spool stored (sealed, with an encryptor): the bytes
         // every recipient gets, shared by the delivery tasks below.
-        let stored: Arc<Vec<u8>> = match write.await {
+        let stored: Arc<[u8]> = match write.await {
             Ok(Ok(stored)) => {
                 info!(queue_id = %queue_id, recipients = rcpt_to.len(), "message spooled");
-                Arc::new(stored.payload)
+                Arc::from(stored.payload)
             }
             Ok(Err(e)) => {
                 error!(error = %e, "spool write failed; refusing with a temporary error");
@@ -434,35 +433,25 @@ impl UserSession {
 }
 
 /// Fast-path delivery of the stored message `stored` (queue ID
-/// `queue_id`): hand each of `recipients` to `sink` on the blocking pool,
-/// then dequeue it from `spool` if every copy was delivered. Failures are
+/// `queue_id`): hand each of `recipients` to `sink`, then dequeue it from `spool` if every copy was delivered. Failures are
 /// logged and left queued for the drain.
 async fn fast_path_deliver(
-    sink: Arc<dyn delivery::DeliverySink>,
+    sink: Arc<dyn sink::DeliverySink>,
     spool: Arc<dyn spool::SpoolWriter>,
     recipients: Vec<spool::SpoolRcpt>,
     queue_id: String,
-    stored: Arc<Vec<u8>>,
+    stored: Arc<[u8]>,
 ) {
     let total = recipients.len();
     let mut delivered = 0usize;
     for rcpt in recipients {
-        let (address, mailbox) = (rcpt.address.clone(), rcpt.mailbox.clone());
-        let attempt = tokio::task::spawn_blocking({
-            let (sink, queue_id, stored) = (sink.clone(), queue_id.clone(), Arc::clone(&stored));
-            move || sink.deliver(&rcpt, &queue_id, &stored)
-        })
-        .await;
-        match attempt {
-            Ok(Ok(())) => {
+        match sink.deliver(&rcpt, &queue_id, Arc::clone(&stored)).await {
+            Ok(()) => {
                 delivered += 1;
-                info!(queue_id = %queue_id, recipient = %address, mailbox = %mailbox, "message delivered");
-            }
-            Ok(Err(e)) => {
-                warn!(queue_id = %queue_id, recipient = %address, error = %e, "fast-path delivery failed; queued for retry");
+                info!(queue_id = %queue_id, recipient = %rcpt.address, mailbox = %rcpt.mailbox, "message delivered");
             }
             Err(e) => {
-                warn!(queue_id = %queue_id, recipient = %address, error = %e, "delivery task panicked; queued for retry");
+                warn!(queue_id = %queue_id, recipient = %rcpt.address, error = %e, "fast-path delivery failed; queued for retry");
             }
         }
     }

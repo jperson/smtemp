@@ -656,7 +656,7 @@ pub(crate) fn test_hash(password: &str) -> String {
 }
 
 /// A credentials file with one `user:hash` line per `(user, password)`
-/// pair, hashed with [`test_hash`].
+/// pair, hashed with `test_hash`.
 #[cfg(any(test, feature = "test-util"))]
 pub fn test_credentials(users: &[(&str, &str)]) -> String {
     users

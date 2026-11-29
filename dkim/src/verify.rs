@@ -2,6 +2,9 @@
 //! PKCS#1 v1.5 and Ed25519), per signature and per message (RFC 6376 §6.1).
 
 use super::*;
+// RSA's Verifier comes from `signature` 2.x (via `rsa`); Ed25519-dalek 3
+// uses `signature` 3.x, so its trait is a separate import.
+use ed25519_dalek::Verifier as _;
 
 /// Whether the signature's AUID (`i=`) domain aligns with the signing
 /// domain (`d=`): equal, or a subdomain, unless the key record sets the

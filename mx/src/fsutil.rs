@@ -9,6 +9,13 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+
+/// How old an uncommitted file (in the spool, or in a maildir's `tmp/`)
+/// must be before a sweep removes it as crash debris. A write takes
+/// seconds, so an hour leaves a wide margin (and covers an operator
+/// mid-way through the requeue procedure).
+pub const DEBRIS_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Mode for every directory mailserv creates (owner only).
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -38,13 +45,15 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
 
 /// Open `path` for writing like `File::create` (create or truncate),
 /// giving a newly created file [`PRIVATE_FILE_MODE`]. An existing file
-/// keeps its mode.
+/// keeps its mode. A symlink at `path` is refused (`ELOOP`) rather than
+/// followed, so a staging name planted in a spool or maildir directory
+/// can never redirect a write (AUDIT W2).
 ///
 /// Returns the open, write-only file.
 ///
 /// # Errors
 ///
-/// Any I/O error from opening the file.
+/// Any I/O error from opening the file, including `ELOOP` for a symlink.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -52,6 +61,7 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(PRIVATE_FILE_MODE);
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
 }
@@ -283,5 +293,27 @@ mod tests {
         assert_eq!(shared_bits(&nested), None);
         std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(shared_bits(&nested), Some(0o055));
+    }
+
+    /// AUDIT W2: a symlink standing where a new private file should go is
+    /// refused, not followed, so a planted staging name can't redirect a
+    /// write; the symlink's target is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn private_file_creation_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("precious");
+        std::fs::write(&target, b"do not overwrite").unwrap();
+        let link = dir.path().join("staged.eml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = create_private_file(&link).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"do not overwrite");
+
+        // The ordinary path (no symlink) still creates a private file.
+        let file = dir.path().join("real.eml");
+        create_private_file(&file).unwrap();
+        assert!(file.is_file());
     }
 }

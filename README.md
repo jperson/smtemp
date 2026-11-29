@@ -18,6 +18,8 @@ time, so the sender's server bounces it. Optional submission ports (587,
 | [DESIGN.md](DESIGN.md) | How the system works today, and its known gaps |
 | [PLAN.md](PLAN.md) | Everything left to do: open gaps, code quality, features |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Readiness verdict, accepted pilot limitations, and the go-live checklist |
+| [docs/ROLLOUT.md](docs/ROLLOUT.md) | Beyond the pilot: assurance without an independent audit, HA, tenant isolation, staged rollout gates |
+| [docs/LAW-ENFORCEMENT.md](docs/LAW-ENFORCEMENT.md) | Stored-data law-enforcement readiness: data map, preservation/retention, export tooling, runbooks |
 | [docs/reviews/](docs/reviews/README.md) | Archived security and design reviews, with the current status of every finding |
 
 **Status:** ready for a limited, monitored pilot (see DEPLOYMENT.md §1),
@@ -334,6 +336,13 @@ runs against a local mock DNS-over-TLS resolver. The one exception is the
 bytes (SMTP framing, headers, DKIM, SPF, DMARC, DNS). CI runs each for 30
 seconds; see [fuzz/README.md](fuzz/README.md) for longer runs.
 
+```sh
+# cargo-fuzz needs a nightly rustc for coverage instrumentation/ASan.
+export PATH="$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:$PATH"
+cd fuzz && cargo fuzz run headers corpus/headers seeds/headers \
+  -- -max_total_time=3600 -timeout=10 -rss_limit_mb=4096
+```
+
 ### Lints (enforced by CI)
 
 `.github/workflows/ci.yml` runs these on every push and pull request (Rust
@@ -396,5 +405,3 @@ drill), see DEPLOYMENT.md Phase F.
 | `dns` | DNS wire codec and pipelined DNS-over-TLS client |
 | `dnsq` | DNS query CLI |
 | `smtp-client` | Demo SMTP client |
-
-claude --resume 60d1a57e-77ae-4534-92db-b43d4c1edf1c

@@ -34,6 +34,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: clippy, warnings are errors
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # mailparse's typed view is behind the off-by-default `typed`
+      # feature; lint it explicitly rather than through another crate's
+      # dev-dependency.
+      - name: clippy, mailparse with the typed view
+        run: cargo clippy -p mailparse --all-targets --all-features -- -D warnings
 
   doc:
     runs-on: ubuntu-latest
@@ -60,6 +65,9 @@ jobs:
       # live-DKIM-key test is #[ignore]d.
       - name: cargo test
         run: cargo test --workspace
+      # The typed view's tests, explicitly (see the clippy job).
+      - name: cargo test, mailparse with the typed view
+        run: cargo test -p mailparse --all-features
 
   audit:
     runs-on: ubuntu-latest

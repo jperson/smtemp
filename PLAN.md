@@ -103,6 +103,14 @@ The one GA blocker left is the independent security review (item 6).
    found one bug (an unstable organizational domain for names with
    control characters, fixed). Open: an independent security review, and
    longer fuzzing campaigns (with AddressSanitizer, on a nightly host).
+   (No budget for an external review: the substitute programme — continuous
+   fuzzing, internal red teams, interop testing — is in
+   [docs/ROLLOUT.md](docs/ROLLOUT.md) §2.)
+
+The wider gap between the pilot and a large rollout (HA, tenant
+isolation, data lifecycle, compliance, staged gates) is collected in
+[docs/ROLLOUT.md](docs/ROLLOUT.md); stored-data law-enforcement readiness
+in [docs/LAW-ENFORCEMENT.md](docs/LAW-ENFORCEMENT.md).
 
 ---
 

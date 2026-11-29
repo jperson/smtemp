@@ -12,8 +12,8 @@ use tracing::{info, warn};
 
 use crate::server::Server;
 use mx::authority::{FileAuthority, RecipientResolver, StaticAuthority};
-use mx::delivery::DeliverySink;
 use mx::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
+use mx::sink::DeliverySink;
 use mx::spool::SpoolWriter;
 use mx::{limit, quota};
 

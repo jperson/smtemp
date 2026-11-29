@@ -53,7 +53,9 @@ async fn main() -> Result<()> {
     // Unprivileged from here: the stores belong to the service user.
     let config = server.config();
     let spool = Arc::new(mx::DiskSpool::open(&config.spool_dir, None)?);
-    let sink: Arc<dyn mx::DeliverySink> = Arc::new(mx::MaildirSink::open(&config.maildir_dir)?);
+    let maildir = Arc::new(mx::MaildirSink::open(&config.maildir_dir)?);
+    mx::sink::spawn_debris_sweep(Arc::clone(&maildir));
+    let sink: Arc<dyn mx::DeliverySink> = maildir;
     mx::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
 
     let stores = mailserv::Stores {

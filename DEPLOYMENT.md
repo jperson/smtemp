@@ -43,6 +43,12 @@ complete.
   `auth-users-file` (C1);
 - storage is on a dedicated filesystem, with disk alerts (B3, G1).
 
+This checklist takes the service to the limited pilot. What a large
+rollout adds — HA, tenant isolation, data lifecycle, compliance, and
+assurance without an independent audit — is in
+[docs/ROLLOUT.md](docs/ROLLOUT.md); stored-data law-enforcement readiness
+is in [docs/LAW-ENFORCEMENT.md](docs/LAW-ENFORCEMENT.md).
+
 ---
 
 ## 2. Known limitations accepted for the pilot

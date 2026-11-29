@@ -7,7 +7,7 @@ design and its gaps are in [DESIGN.md](../../DESIGN.md).
 
 | Report | What it covers |
 |---|---|
-| [AUDIT.md](AUDIT.md) | Security audit rounds 2–9 (2026-11-22 to 2026-11-26) and their fix-status addenda |
+| [AUDIT.md](AUDIT.md) | Security audit rounds 2–10 (2026-11-22 to 2026-11-29) and their fix-status addenda. Round 10 is the final go-live review: it fixes an AUTH credential-logging leak, clears a new dependency advisory, and closes the A1/P14/W2 maintenance items |
 | [REFACTOR.md](REFACTOR.md) | Code-quality, refactoring and repository-hygiene review (2026-11-26, `53be105`) |
 
 ## Earlier reports

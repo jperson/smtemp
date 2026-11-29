@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 use crate::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
-use crate::{authority, delivery, limit, spool};
+use crate::{authority, limit, sink, spool};
 
 /// A shutdown receiver that never signals: its sender is already
 /// gone, so `shutdown_signal` stays pending (tests that aren't about
@@ -190,25 +190,52 @@ impl spool::SpoolWriter for MemorySpool {
 #[derive(Debug, Default)]
 pub struct HoldingSink;
 
-impl delivery::DeliverySink for HoldingSink {
+impl sink::DeliverySink for HoldingSink {
     fn name(&self) -> &str {
         "null"
     }
 
-    fn deliver(
-        &self,
-        _rcpt: &spool::SpoolRcpt,
-        _queue_id: &str,
-        _message: &[u8],
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("held for the drain")
+    fn deliver<'a>(
+        &'a self,
+        _rcpt: &'a spool::SpoolRcpt,
+        _queue_id: &'a str,
+        _message: Arc<[u8]>,
+    ) -> sink::SinkFuture<'a, ()> {
+        Box::pin(async { anyhow::bail!("held for the drain") })
     }
 
-    fn usage(&self, _mailbox: &str) -> anyhow::Result<u64> {
-        Ok(0)
+    fn usage<'a>(&'a self, _mailbox: &'a str) -> sink::SinkFuture<'a, u64> {
+        Box::pin(async { Ok(0) })
     }
+}
 
-    fn sweep_debris(&self, _now: u64, _min_age: Duration) -> anyhow::Result<Vec<String>> {
-        Ok(Vec::new())
+/// A metadata record with plausible values; tests override the
+/// fields they care about via struct update syntax.
+pub fn sample_meta() -> spool::SpoolMeta {
+    spool::SpoolMeta {
+        queue_id: "0000000064f1.0123456789abcdef".into(),
+        session_id: "session-1".into(),
+        server_domain: "mail.test".into(),
+        received_at: jiff::Timestamp::now().to_string(),
+        peer: "127.0.0.1:40000".into(),
+        helo: Some("client.test".into()),
+        mail_from: Some("sender@example.test".into()),
+        rcpt_to: vec![spool::SpoolRcpt {
+            address: "user@example.org".into(),
+            mailbox: "user@example.org".into(),
+            user: Some("alice".into()),
+            public_key: None,
+            key_generation: None,
+        }],
+        spf_result: Some(spf::SpfResult::Pass),
+        spf_helo: None,
+        dkim: Vec::new(),
+        dmarc: None,
+        authenticated: None,
+        tls_active: false,
+        message_size: 0,
+        encryption: None,
+        display_name_claims: Vec::new(),
+        display_name_claims_truncated: None,
     }
 }

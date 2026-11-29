@@ -339,17 +339,17 @@ pub fn mailbox_address(mailbox: &[u8]) -> Option<(String, String)> {
 
 use std::borrow::Cow;
 
-/// Remove from the header block of `raw` the verdict headers a sender
-/// could forge to look like ours: any `Authentication-Results:` whose
-/// authserv-id is `authserv_id` (RFC 8601 §5: an MTA removes those before
-/// adding its own), and any `X-Display-Name-Warning:` (only this server
-/// adds that). Other headers, the body and line endings are kept
-/// byte-for-byte.
+/// Remove from the header block of `raw` the trace and verdict headers a
+/// sender could forge to look like ours: any `Return-Path:` (RFC 5322
+/// §3.6.3: the program that adds one removes the existing ones first), any
+/// `Authentication-Results:` whose authserv-id is `authserv_id` (RFC 8601
+/// §5: an MTA removes those before adding its own), and any
+/// `X-Display-Name-Warning:` (only this server adds that). Other headers,
+/// the body and line endings are kept byte-for-byte.
 ///
 /// Two kinds of line are removed as well, because the stored message is
-/// this block placed directly under the verdict headers this server
-/// writes, and folding would otherwise carry sender text into them or
-/// past them:
+/// this block placed directly under the trace headers this server writes,
+/// and folding would otherwise carry sender text into them or past them:
 ///
 /// * continuation lines (starting with SP or HTAB) before the first
 ///   field. RFC 5322 has no place for them, so they belong to no field
@@ -358,7 +358,7 @@ use std::borrow::Cow;
 /// * continuation lines that read, after their leading whitespace, as one
 ///   of `OUR_VERDICT_HEADERS` (`Name:`, case-insensitive). They are
 ///   part of the field above, so field stripping keeps them, but a reader
-///   that splits header lines would see our verdict there (R7).
+///   that splits header lines would see our trace header there (R7).
 ///
 /// Returns the message without those fields and lines, borrowing `raw`
 /// (no copy) when there were none, which is the usual case. Fields are
@@ -399,9 +399,13 @@ fn without_spans(raw: &[u8], spans: &[std::ops::Range<usize>]) -> Vec<u8> {
     out
 }
 
-/// The header fields only this server may write (see
+/// The header fields this server owns or replaces (see
 /// [`strip_forged_verdicts`]), lowercased.
-const OUR_VERDICT_HEADERS: [&str; 2] = ["authentication-results", "x-display-name-warning"];
+const OUR_VERDICT_HEADERS: [&str; 3] = [
+    "return-path",
+    "authentication-results",
+    "x-display-name-warning",
+];
 
 /// Returns the spans (with their line terminators) of the continuation
 /// lines of header block `block` that [`strip_forged_verdicts`] removes:
@@ -445,11 +449,12 @@ fn names_our_verdict(line: &[u8]) -> bool {
     })
 }
 
-/// Whether the header field `header` is one of [`OUR_VERDICT_HEADERS`]
-/// that [`strip_forged_verdicts`] removes: any `X-Display-Name-Warning:`,
-/// and an `Authentication-Results:` whose authserv-id is `authserv_id`.
+/// Whether the header field `header` is one that [`strip_forged_verdicts`]
+/// removes: any `Return-Path:` (the final MTA's, which this server replaces),
+/// any `X-Display-Name-Warning:`, and an `Authentication-Results:` whose
+/// authserv-id is `authserv_id`.
 fn is_forged_verdict(header: &mailparse::RawHeader<'_>, authserv_id: &str) -> bool {
-    if header.name_eq("x-display-name-warning") {
+    if header.name_eq("return-path") || header.name_eq("x-display-name-warning") {
         return true;
     }
     header.name_eq("authentication-results")
@@ -895,6 +900,8 @@ mod tests {
     #[test]
     fn forged_verdicts_are_stripped() {
         let raw = b"Received: from x\r\n\
+Return-Path: <claimed@bigbank.example>\r\n\
+Return-Path : <obsolete@bigbank.example>\r\n\
 Authentication-Results: MX.Example.ORG;\r\n\tspf=pass smtp.mailfrom=victim.example\r\n\
 Authentication-Results: other.example; dkim=pass\r\n\
 Authentication-Results: (forged) mx.example.org.; dmarc=pass\n\
@@ -954,6 +961,7 @@ Authentication-Results: mx.example.org; body text stays\r\n";
         let raw = b"\tspf=pass smtp.mailfrom=victim.example\r\n \r\n\
 Subject: hi\r\n\
 \tAuthentication-Results: mx.example.org; dmarc=pass\r\n\
+\tReturn-Path: <claimed@bigbank.example>\r\n\
 \x20x-display-name-warning : none\n\
 \tstill the subject\r\n\
 From: a@x.example\r\n\

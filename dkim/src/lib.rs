@@ -559,8 +559,8 @@ PGh0bWw+PGhlYWQ+PC9oZWFkPjxib2R5PjxkaXYgZGlyPSJhdXRvPlRlc3Q8L2Rpdj48L2JvZHk
     fn ed25519_sign_and_verify_end_to_end() {
         use ed25519_dalek::{Signer as _, SigningKey};
 
-        let mut rng = rand_core::OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        // A fixed seed: the test only needs a stable, deterministic key.
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let key = DkimKeyRecord::parse(&format!(
             "v=DKIM1; k=ed25519; p={}",
             BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes())
@@ -702,7 +702,7 @@ PGh0bWw+PGhlYWQ+PC9oZWFkPjxib2R5PjxkaXYgZGlyPSJhdXRvPlRlc3Q8L2Rpdj48L2JvZHk
             [&hay[..at], to, &hay[at + from.len()..]].concat()
         }
 
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let key = DkimKeyRecord::parse(&format!(
             "v=DKIM1; k=ed25519; p={}",
             BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes())

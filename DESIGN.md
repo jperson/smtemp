@@ -102,9 +102,17 @@ headers.rs     raw header checks: the single From:, its authors, bare CRs
 verdict.rs     DKIM/DMARC summaries recorded with each message
 quota.rs       storage limits: mailbox quota, free-disk floor
 auth.rs        credentials (argon2id), reload, sender grants
-authority.rs   recipient authority (RecipientResolver; file-backed, hot-reloaded)
-spool.rs       durable queue (SpoolWriter, SpoolQueue, DiskSpool)
-delivery.rs    trace headers, DeliverySink, MaildirSink, the drain (spawn_drain)
+authority.rs   recipient authority: RecipientResolver, Resolution, Recipient
+  authority/file.rs   FileAuthority (the JSON file, hot-reloaded)
+  authority/fixed.rs  StaticAuthority (every local-part at --local-domains; testing)
+spool.rs       durable queue: SpoolWriter, SpoolQueue, PayloadEncryptor, SpoolMeta
+  spool/disk.rs       DiskSpool
+sink.rs        where mail goes: DeliverySink, SinkFuture
+  sink/maildir.rs     MaildirSink, its debris sweep (spawn_debris_sweep)
+  sink/routing.rs     RoutingSink
+drain.rs       the retry engine: drain_at, spawn_drain, the retry schedule
+trace.rs       trace headers added at acceptance (Return-Path, Received,
+               Authentication-Results)
 limit.rs       per-IP connection, DNS and AUTH-failure limits
 fsutil.rs      file modes, owned directories
 testutil.rs    test helpers (mock resolvers, in-memory stores), also for
@@ -503,7 +511,19 @@ All of this travels with the message in the spool metadata (`SpoolRcpt`).
   written (and would be sealed). The fast path and the drain deliver it
   verbatim, so delivery never touches the message bytes.
 
-**Delivery** (`DeliverySink`, `MaildirSink`, `--maildir-dir`):
+**Delivery** (`DeliverySink`, `MaildirSink`, `RoutingSink`, `--maildir-dir`):
+- **The seam.** `DeliverySink` has `deliver` and `usage`, both
+  asynchronous: they return boxed `Send` futures (`SinkFuture`), so the
+  trait works as `dyn DeliverySink` and a sink over the network (object
+  storage, another server) awaits its I/O instead of holding a thread.
+  `deliver` takes the message as `Arc<[u8]>`, shared by every copy. A sink
+  must not block in these methods; `MaildirSink` runs its file work on the
+  blocking pool (`deliver_blocking`, `usage_blocking`).
+- **Routing.** `RoutingSink` sends each routing mailbox's domain to a sink
+  of its own (exact, case-insensitive match) and every other domain to a
+  default, for both `deliver` and `usage`, so a copy and its quota check
+  go to the same store. `main` builds it; the stock `main` uses a single
+  `MaildirSink`.
 - **Path.** One maildir per routing mailbox: `{root}/{domain}/{local}/new`.
   The sink re-validates each path component, as defence in depth against
   path traversal.
@@ -515,7 +535,8 @@ All of this travels with the message in the spool metadata (`SpoolRcpt`).
   `new/`, and then `new/` itself is fsynced, so the rename survives a power
   cut before the message is dequeued. Crash leftovers in a maildir's
   `tmp/` older than an hour are swept at startup and hourly
-  (`DeliverySink::sweep_debris`).
+  (`MaildirSink::sweep_debris`, run by `sink::spawn_debris_sweep`,
+  which `main` starts for its maildir sink).
 - **Idempotent** per (envelope address, queue ID): the file name is
   `{queue ID}.{tag}.eml`, so several catch-all addresses routed to one
   inbox get one copy each. The tag is injective: letters, digits, `.` and
@@ -581,8 +602,10 @@ All of this travels with the message in the spool metadata (`SpoolRcpt`).
   restart is harmless: the message is still queued and delivery is
   idempotent.
 
-**Queue drain** (startup, then every 60 s, on the blocking pool;
-`delivery::drain_at`):
+**Queue drain** (startup, then every 60 s; `drain::drain_at`, async:
+the spool calls run on the blocking pool and each copy's delivery is
+awaited; each pass is a task of its own, so a panicking sink ends that
+pass and not the drain):
 - **Retry schedule.** A message that isn't due yet is skipped without
   reading its payload. "Due" means a backoff of 1 min, doubling to 1 h,
   since its last failure.

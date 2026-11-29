@@ -20,11 +20,13 @@ use tracing_subscriber::{EnvFilter, Registry};
 
 mod auth;
 mod authority;
+mod clock;
 mod config;
 mod delivery;
 mod fsutil;
 mod hashpw;
 mod limit;
+mod locks;
 mod privdrop;
 mod quota;
 mod server;

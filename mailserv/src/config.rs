@@ -997,11 +997,13 @@ mod tests {
         assert!(resolve(&["--authority", "/etc/mailserv/authority.json"]).is_ok());
         let file: FileConfig =
             toml::from_str("authority = \"/etc/mailserv/authority.json\"").unwrap();
-        assert!(resolve_config(
-            Args::parse_from(["mailserv", "--domain", "d.example"]),
-            file
-        )
-        .is_ok());
+        assert!(
+            resolve_config(
+                Args::parse_from(["mailserv", "--domain", "d.example"]),
+                file
+            )
+            .is_ok()
+        );
         // Unprivileged ports keep the testing fallback.
         for port in ["1024", "2525", "65535"] {
             assert!(resolve(&["--port", port]).is_ok(), "port {port}");

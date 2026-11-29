@@ -1,9 +1,8 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use deku::prelude::*;
 use ipnet::Ipv4Net;
 use serde::Serialize;
 use std::io::BufReader;
-use std::io::Write;
 use std::net::Ipv4Addr;
 
 /// The EDNS0 payload size we advertise in queries (bytes): the DNS flag
@@ -53,7 +52,6 @@ impl Edns0 {
     }
 }
 
-#[allow(dead_code)]
 /// A DNS message: header, question section, and the three answer
 /// sections. Parsed from (or written to) the wire format.
 #[derive(Debug, Clone, Serialize)]
@@ -198,13 +196,13 @@ impl DnsMessage {
                 rr.ttl,
             )?);
         }
-        if let Some(edns) = &found {
-            if edns.version > 0 {
-                return Err(anyhow!(
-                    "EDNS0 violation: responder answered with version {} (we requested 0)",
-                    edns.version
-                ));
-            }
+        if let Some(edns) = &found
+            && edns.version > 0
+        {
+            return Err(anyhow!(
+                "EDNS0 violation: responder answered with version {} (we requested 0)",
+                edns.version
+            ));
         }
         Ok(found)
     }
@@ -274,28 +272,29 @@ impl DnsMessage {
     /// encoding failure.
     pub fn to_vec(&self) -> Result<Vec<u8>> {
         let mut header = self.header.clone();
-        header.question_count = self.questions.len() as u16;
-        header.answer_count = self.answers.len() as u16;
-        header.authority_resource_records = self.authorities.len() as u16;
-        header.additional_resource_records_count = self.additionals.len() as u16;
+        let count = |n: usize| u16::try_from(n).map_err(|_| anyhow!("too many records ({n})"));
+        header.question_count = count(self.questions.len())?;
+        header.answer_count = count(self.answers.len())?;
+        header.authority_resource_records = count(self.authorities.len())?;
+        header.additional_resource_records_count = count(self.additionals.len())?;
 
         let mut data = Vec::new();
-        let _ = data.write_all(header.to_bytes()?.as_slice());
+        data.extend_from_slice(header.to_bytes()?.as_slice());
 
         for q in &self.questions {
-            let _ = data.write_all(q.to_bytes()?.as_slice());
+            data.extend_from_slice(q.to_bytes()?.as_slice());
         }
 
         for a in &self.answers {
-            let _ = data.write_all(a.to_bytes()?.as_slice());
+            data.extend_from_slice(a.to_bytes()?.as_slice());
         }
 
         for a in &self.authorities {
-            let _ = data.write_all(a.to_bytes()?.as_slice());
+            data.extend_from_slice(a.to_bytes()?.as_slice());
         }
 
         for a in &self.additionals {
-            let _ = data.write_all(a.to_bytes()?.as_slice());
+            data.extend_from_slice(a.to_bytes()?.as_slice());
         }
 
         Ok(data)
@@ -349,7 +348,6 @@ pub struct DnsHeader {
     pub additional_resource_records_count: u16,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 /// One entry of the question section: a name plus type and class.
 pub struct DnsQuestion {
@@ -394,14 +392,13 @@ impl DnsQuestion {
     /// The name has no valid wire form ([`InvalidName`]).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut data: Vec<u8> = vec![];
-        let _ = data.write_all(self.name.to_bytes()?.as_slice());
-        let _ = data.write_all(&self.record_type.to_be_bytes());
-        let _ = data.write_all(&self.record_class.to_be_bytes());
+        data.extend_from_slice(self.name.to_bytes()?.as_slice());
+        data.extend_from_slice(&self.record_type.to_be_bytes());
+        data.extend_from_slice(&self.record_class.to_be_bytes());
         Ok(data)
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq, Clone, Serialize)]
 /// One resource record from any answer section.
 pub struct DnsResourceRecord {
@@ -463,13 +460,15 @@ impl DnsResourceRecord {
     /// ([`InvalidName`]).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut data: Vec<u8> = vec![];
-        let _ = data.write_all(self.name.to_bytes()?.as_slice());
-        let _ = data.write_all(&self.record_type.to_be_bytes());
-        let _ = data.write_all(&self.record_class.to_be_bytes());
-        let _ = data.write_all(&self.ttl.to_be_bytes());
+        data.extend_from_slice(self.name.to_bytes()?.as_slice());
+        data.extend_from_slice(&self.record_type.to_be_bytes());
+        data.extend_from_slice(&self.record_class.to_be_bytes());
+        data.extend_from_slice(&self.ttl.to_be_bytes());
         let rdata = self.rdata.to_bytes()?;
-        let _ = data.write_all(&(rdata.len() as u16).to_be_bytes());
-        let _ = data.write_all(rdata.as_slice());
+        let rdlength = u16::try_from(rdata.len())
+            .map_err(|_| anyhow!("rdata too long ({} bytes)", rdata.len()))?;
+        data.extend_from_slice(&rdlength.to_be_bytes());
+        data.extend_from_slice(rdata.as_slice());
 
         Ok(data)
     }
@@ -555,7 +554,7 @@ impl Label {
         if !self.0.is_empty() {
             for part in self.0.split(".") {
                 data.push(part.len() as u8);
-                let _ = data.write_all(part.as_bytes());
+                data.extend_from_slice(part.as_bytes());
             }
         }
 
@@ -865,13 +864,13 @@ impl QType {
             QType::CNAME(label) => label.to_bytes()?,
             QType::SOA(mname, rname, serial, refresh, retry, expire, minimum) => {
                 let mut data: Vec<u8> = vec![];
-                let _ = data.write_all(mname.to_bytes()?.as_slice());
-                let _ = data.write_all(rname.to_bytes()?.as_slice());
-                let _ = data.write_all(serial.to_be_bytes().as_slice());
-                let _ = data.write_all(refresh.to_be_bytes().as_slice());
-                let _ = data.write_all(retry.to_be_bytes().as_slice());
-                let _ = data.write_all(expire.to_be_bytes().as_slice());
-                let _ = data.write_all(minimum.to_be_bytes().as_slice());
+                data.extend_from_slice(mname.to_bytes()?.as_slice());
+                data.extend_from_slice(rname.to_bytes()?.as_slice());
+                data.extend_from_slice(serial.to_be_bytes().as_slice());
+                data.extend_from_slice(refresh.to_be_bytes().as_slice());
+                data.extend_from_slice(retry.to_be_bytes().as_slice());
+                data.extend_from_slice(expire.to_be_bytes().as_slice());
+                data.extend_from_slice(minimum.to_be_bytes().as_slice());
                 data
             }
             QType::MB(label) => label.to_bytes()?,
@@ -880,30 +879,30 @@ impl QType {
             QType::NULL(v) => v.to_vec(),
             QType::WKS(ipv4, proto, bitmap) => {
                 let mut data: Vec<u8> = vec![];
-                let _ = data.write_all(ipv4.to_bits().to_be_bytes().as_ref());
-                let _ = data.write(&[*proto]);
-                let _ = data.write_all(bitmap);
+                data.extend_from_slice(ipv4.to_bits().to_be_bytes().as_ref());
+                data.push(*proto);
+                data.extend_from_slice(bitmap);
                 data
             }
             QType::PTR(label) => label.to_bytes()?,
             QType::HINFO(s) => s.as_bytes().to_vec(),
             QType::MINFO(rmailbx, emailbx) => {
                 let mut data: Vec<u8> = vec![];
-                let _ = data.write_all(rmailbx.to_bytes()?.as_slice());
-                let _ = data.write_all(emailbx.to_bytes()?.as_slice());
+                data.extend_from_slice(rmailbx.to_bytes()?.as_slice());
+                data.extend_from_slice(emailbx.to_bytes()?.as_slice());
                 data
             }
             QType::MX(p, label) => {
                 let mut data: Vec<u8> = vec![];
-                let _ = data.write_all(p.to_be_bytes().as_slice());
-                let _ = data.write_all(label.to_bytes()?.as_slice());
+                data.extend_from_slice(p.to_be_bytes().as_slice());
+                data.extend_from_slice(label.to_bytes()?.as_slice());
                 data
             }
             QType::TXT(s) => {
                 let mut data: Vec<u8> = vec![];
                 for chunk in s.as_bytes().chunks(255) {
                     data.push(chunk.len() as u8);
-                    let _ = data.write_all(chunk);
+                    data.extend_from_slice(chunk);
                 }
                 data
             }
@@ -1070,11 +1069,23 @@ mod tests {
     }
 
     #[test]
-    fn test_txt_response() {
-        let data = RESPONSE_FIXTURE.to_vec();
+    fn txt_response_fixture_decodes() {
+        let (_, dq) = DnsMessage::from_bytes(RESPONSE_FIXTURE).unwrap();
 
-        let (_, dq) = DnsMessage::from_bytes(&data).unwrap();
-        println!("{:?}", dq);
+        assert_eq!(dq.questions.len(), 1);
+        assert_eq!(dq.questions[0].name, Label::new("reddit.com".into()));
+        assert_eq!(dq.questions[0].record_type, 0x10);
+        assert_eq!(dq.answers.len(), 16);
+        assert_eq!(dq.additionals.len(), 1);
+        assert!(
+            dq.answers
+                .iter()
+                .all(|rr| matches!(rr.rdata, QType::TXT(_)))
+        );
+        assert_eq!(
+            dq.answers[0].rdata,
+            QType::TXT("614ac4be-8664-4cea-8e29-f84d08ad875c".into())
+        );
     }
 
     /// Queries advertise the flag-day-2020 payload size, and a parsed

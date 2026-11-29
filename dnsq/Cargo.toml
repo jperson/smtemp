@@ -1,15 +1,17 @@
 [package]
 name = "dnsq"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.86"
-clap = { version = "4.5.15", features = ["derive"] }
-dns = { path = "../dns" }
-serde = { version = "1.0.218", features = ["derive"] }
-serde_json = "1.0.124"
-tokio = { version = "1.39.2", features = ["rt", "macros"] }
+anyhow.workspace = true
+clap.workspace = true
+dns.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
-[lints.clippy]
-upper_case_acronyms = "allow"
+[lints]
+workspace = true

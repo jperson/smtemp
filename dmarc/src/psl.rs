@@ -152,7 +152,7 @@ pub fn organizational_domain(domain: &str) -> Option<String> {
 /// from the implicit `*` rule: the name sits under a suffix the snapshot
 /// knows (`com`, `co.uk`), so it can belong to a real registrant. `false`
 /// for an unlisted TLD (`example`, `invalid`, a made-up one) and for a
-/// name [`normalize`] refuses.
+/// name `normalize` refuses.
 pub fn has_listed_suffix(domain: &str) -> bool {
     normalize(domain).is_some_and(|domain| {
         let (suffix, listed) = suffix_of(&domain);
@@ -236,7 +236,7 @@ fn punycode(input: &str) -> Option<String> {
 
     let code_points: Vec<u32> = input.chars().map(u32::from).collect();
     let mut output: String = input.chars().filter(char::is_ascii).collect();
-    let basic = output.len() as u32;
+    let basic = u32::try_from(output.len()).ok()?;
     let mut handled = basic;
     if basic > 0 {
         output.push('-');

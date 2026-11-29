@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Result};
+//! SPF record AST parsing.
+
+use anyhow::{Result, anyhow};
 use memchr;
 
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -778,12 +780,11 @@ mod tests {
     }
 
     #[test]
-    fn test_ipv4net() {
+    fn bare_ipv4_address_is_a_single_host_network() {
+        // `ip4:10.0.0.25` (no prefix) must match exactly that address.
         let ip4s = Ipv4Net::from("10.0.0.25".parse::<Ipv4Addr>().unwrap());
-        println!("{:?}", ip4s.hosts());
-        println!(
-            "{:?}",
-            ip4s.contains(&"10.0.0.25".parse::<Ipv4Addr>().unwrap())
-        );
+        assert_eq!(ip4s.prefix_len(), 32);
+        assert!(ip4s.contains(&"10.0.0.25".parse::<Ipv4Addr>().unwrap()));
+        assert!(!ip4s.contains(&"10.0.0.26".parse::<Ipv4Addr>().unwrap()));
     }
 }

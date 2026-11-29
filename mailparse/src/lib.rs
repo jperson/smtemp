@@ -10,7 +10,6 @@
 //! singleton field (From, To, Subject, ...), an unparseable date, or an
 //! address field without a mailbox fails the typed parse (see
 //! [`parse_headers`]). The raw view never fails on header syntax.
-#![warn(missing_docs)]
 
 use std::collections::HashMap;
 

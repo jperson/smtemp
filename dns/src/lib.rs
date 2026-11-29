@@ -4,10 +4,8 @@
 //! Response parsing is total (bounds-checked everywhere): responses come
 //! from the configured resolver, which may be buggy, spoofed, or
 //! compromised — a malformed answer is an `Err`, never a panic.
-#![warn(missing_docs)]
 
-use anyhow::{anyhow, Context, Result};
-use rand::prelude::*;
+use anyhow::{Context, Result, anyhow};
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -18,14 +16,16 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-use tokio_rustls::TlsConnector;
 
 /// The DNS protocol module: message/record codec and wire helpers.
 pub mod proto;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 use crate::proto::{DnsMessage, DnsQuestion, DnsResourceRecord, Label, QType};
 
 /// Why [`DnsClient::query`] got no response.
@@ -220,7 +220,7 @@ fn one_shot_query(
     record_type: u16,
     record_class: u16,
 ) -> Result<(DnsMessage, Vec<u8>)> {
-    let id: u16 = rand::thread_rng().gen();
+    let id: u16 = rand::random();
     let question = DnsQuestion {
         name: Label::new(proto::normalize_name(domain)?.to_string()),
         record_type,
@@ -753,9 +753,8 @@ impl Drop for Pipeline {
 /// authenticates the channel); the table holds at most the in-flight
 /// limit, so a free ID is found almost immediately.
 fn free_transaction_id(in_flight: &HashMap<u16, PendingQuery>) -> u16 {
-    let mut rng = rand::thread_rng();
     loop {
-        let id: u16 = rng.gen();
+        let id: u16 = rand::random();
         if !in_flight.contains_key(&id) {
             return id;
         }
@@ -1152,10 +1151,10 @@ impl DnsClient {
     /// Connecting fails or exceeds the timeout.
     async fn get_or_connect(&self, slot: &Slot) -> Result<Arc<Pipeline>> {
         let mut conn = slot.conn.lock().await;
-        if let Some(pipeline) = conn.as_ref() {
-            if !pipeline.is_closed() {
-                return Ok(Arc::clone(pipeline));
-            }
+        if let Some(pipeline) = conn.as_ref()
+            && !pipeline.is_closed()
+        {
+            return Ok(Arc::clone(pipeline));
         }
         // Drop a closed connection now; its tasks stop once the queries
         // still holding it finish.
@@ -1439,94 +1438,14 @@ mod tests {
 
     // -- Integration: a real DoT server on loopback -------------------
 
-    /// A minimal DNS-over-TLS test server: answers every query with a
-    /// single A record (TTL 60), counts connections and wire queries,
-    /// and — when `close_after_queries` is given — drops the
-    /// connection after that many queries *on the same connection*,
-    /// modeling an idle-timeout close so reconnect behavior can be
-    /// exercised.
-    ///
-    /// Returns the bound address, the server's certificate (to load
-    /// into the client's trust store — the client and server must share
-    /// one self-signed cert), and the two counters.
-    async fn spawn_mock_dot(
-        close_after_queries: Option<u32>,
-    ) -> (
-        std::net::SocketAddr,
-        rustls_pki_types::CertificateDer<'static>,
-        Arc<std::sync::atomic::AtomicU32>,
-        Arc<std::sync::atomic::AtomicU32>,
-    ) {
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-            cert.key_pair.serialize_der().into(),
-        );
-        let config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conns = Arc::new(AtomicU32::new(0));
-        let queries = Arc::new(AtomicU32::new(0));
-
-        let conns_task = Arc::clone(&conns);
-        let queries_task = Arc::clone(&queries);
-        tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
-                conns_task.fetch_add(1, Ordering::SeqCst);
-                let Ok(mut tls) = acceptor.accept(sock).await else {
-                    continue;
-                };
-                let close_after = close_after_queries;
-                let mut served_on_conn = 0u32;
-                while let Ok(len) = tls.read_u16().await {
-                    if len == 0 {
-                        break;
-                    }
-                    let mut buf = vec![0; usize::from(len)];
-                    if tls.read_exact(&mut buf).await.is_err() {
-                        break;
-                    }
-                    let Ok((_, query)) = DnsMessage::from_bytes(&buf) else {
-                        break;
-                    };
-                    let _ = queries_task.fetch_add(1, Ordering::SeqCst);
-                    served_on_conn += 1;
-                    let mut resp =
-                        DnsMessage::new(query.header.transaction_id, query.questions.clone());
-                    resp.header.qr = 1;
-                    resp.answers.push(DnsResourceRecord {
-                        name: Label::new(String::new()),
-                        record_type: 1,
-                        record_class: 1,
-                        ttl: 60,
-                        rdlength: 4,
-                        rdata: QType::A("192.0.2.1".parse().unwrap()),
-                    });
-                    let bytes = resp.to_vec().unwrap();
-                    if tls.write_u16(bytes.len() as u16).await.is_err()
-                        || tls.write_all(&bytes).await.is_err()
-                    {
-                        break;
-                    }
-                    if close_after.is_some_and(|n| served_on_conn >= n) {
-                        // Having answered, drop the connection (as an
-                        // idle-timeout or restart would): the client
-                        // must reconnect transparently on its next
-                        // query.
-                        break;
-                    }
-                }
-            }
-        });
-
-        (addr, cert_der, conns, queries)
+    /// A local DoT resolver answering every query with one A record for
+    /// 192.0.2.1, closing each connection after `close_after` queries.
+    async fn mock_a(close_after: Option<u32>) -> testing::MockDot {
+        testing::MockDot::spawn_with(
+            |_| testing::MockAnswer::a("192.0.2.1".parse().unwrap()),
+            close_after,
+        )
+        .await
     }
 
     /// A listener that accepts connections and never sends a byte (a
@@ -1546,19 +1465,13 @@ mod tests {
     /// The one-shot DoT query answers through a real TLS exchange.
     #[tokio::test]
     async fn one_shot_tls_query_answers() {
-        let (addr, server_cert, _conns, queries) = spawn_mock_dot(None).await;
-        let mut roots = RootCertStore::empty();
-        roots.add(server_cert).unwrap();
-        let config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        let resp = query_tls_at(addr, config, "a.test", 1, 1, Duration::from_secs(5))
+        let mock = mock_a(None).await;
+        let config = testing::client_config_trusting(&mock.cert);
+        let resp = query_tls_at(mock.addr, config, "a.test", 1, 1, Duration::from_secs(5))
             .await
             .unwrap();
         assert!(matches!(resp.answers[0].rdata, QType::A(_)));
-        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Against a resolver that never answers, both one-shot transports
@@ -1692,23 +1605,11 @@ mod tests {
     #[tokio::test]
     async fn trailing_dot_names_share_the_cache_entry() {
         use std::sync::atomic::Ordering;
-        let (addr, server_cert, _conns, queries) = spawn_mock_dot(None).await;
-        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        roots.add(server_cert).unwrap();
-        let config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        let client = DnsClient::with_config(
-            "127.0.0.1".parse().unwrap(),
-            config,
-            Duration::from_secs(5),
-            Some(format!("127.0.0.1:{}", addr.port())),
-        );
+        let mock = mock_a(None).await;
+        let client = mock.client(Duration::from_secs(5));
         client.query("a.test.", 1).await.unwrap();
         client.query(" A.test ", 1).await.unwrap();
-        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
         assert_eq!(client.stats().cache_hits, 1);
     }
 
@@ -1716,8 +1617,8 @@ mod tests {
     /// refused by default and trusted once its CA is added.
     #[tokio::test]
     async fn extra_root_trusts_a_private_resolver() {
-        let (addr, server_cert, _conns, _queries) = spawn_mock_dot(None).await;
-        let endpoint = format!("127.0.0.1:{}", addr.port());
+        let mock = mock_a(None).await;
+        let endpoint = mock.endpoint();
         let client = |config| {
             DnsClient::with_config(
                 "127.0.0.1".parse().unwrap(),
@@ -1739,7 +1640,7 @@ mod tests {
 
         // With the CA added, the same resolver is trusted.
         let trusted = client(default_client_config())
-            .with_extra_roots(&[server_cert])
+            .with_extra_roots(std::slice::from_ref(&mock.cert))
             .unwrap();
         let resp = trusted.query("a.test", 1).await.unwrap();
         assert!(matches!(
@@ -1756,27 +1657,13 @@ mod tests {
     async fn reuses_connections_and_caches_results() {
         use std::sync::atomic::Ordering;
 
-        let (addr, server_cert, conns, queries) = spawn_mock_dot(Some(2)).await;
-        let endpoint = format!("127.0.0.1:{port}", port = addr.port());
-
-        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        roots.add(server_cert).expect("valid self-signed cert");
-        let config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        let client = DnsClient::with_config(
-            "127.0.0.1".parse().unwrap(),
-            config,
-            Duration::from_secs(5),
-            Some(endpoint),
-        );
+        let mock = mock_a(Some(2)).await;
+        let client = mock.client(Duration::from_secs(5));
 
         // First query: one connection, one wire query.
         let answer = client.query("a.test", 1).await.unwrap();
-        assert_eq!(conns.load(Ordering::SeqCst), 1);
-        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
         assert!(
             matches!(answer.answers.first().map(|a| &a.rdata), Some(QType::A(_))),
             "expected an A answer"
@@ -1784,23 +1671,23 @@ mod tests {
 
         // Identical query: served from the cache, nothing on the wire.
         client.query("a.test", 1).await.unwrap();
-        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
 
         // Distinct query: same connection (no new handshake).
         client.query("b.test", 1).await.unwrap();
-        assert_eq!(conns.load(Ordering::SeqCst), 1);
-        assert_eq!(queries.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 2);
 
         // The server drops the connection after the second query; the
         // next query must transparently reconnect and succeed.
         client.query("c.test", 1).await.unwrap();
-        assert_eq!(conns.load(Ordering::SeqCst), 2);
-        assert_eq!(queries.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 3);
 
         // And the new connection is itself reused.
         client.query("d.test", 1).await.unwrap();
-        assert_eq!(conns.load(Ordering::SeqCst), 2);
-        assert_eq!(queries.load(Ordering::SeqCst), 4);
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 4);
 
         // Metrics mirror what happened: 5 queries, 1 cache hit, 2
         // connections, 4 answered exchanges, nothing left in flight. The
@@ -1839,16 +1726,7 @@ mod tests {
     /// connection without waiting.
     #[tokio::test]
     async fn slow_lookup_does_not_block_other_lookups() {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-            cert.key_pair.serialize_der().into(),
-        );
-        let server_config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let (acceptor, cert_der) = testing::self_signed_acceptor();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1987,16 +1865,7 @@ mod tests {
     async fn spawn_mock(mode: MockMode) -> Mock {
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-            cert.key_pair.serialize_der().into(),
-        );
-        let server_config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let (acceptor, cert_der) = testing::self_signed_acceptor();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let conns = Arc::new(AtomicU32::new(0));

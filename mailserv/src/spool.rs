@@ -22,7 +22,6 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -477,7 +476,7 @@ impl SpoolWriter for DiskSpool {
         // Payload first. A failure here leaves at most a staging file in
         // tmp/ and nothing in new/.
         let payload_tmp = self.tmp.join(format!("{queue_id}.eml"));
-        write_durable(&payload_tmp, &payload)?;
+        crate::fsutil::write_durable(&payload_tmp, &payload)?;
         std::fs::rename(&payload_tmp, self.part(&queue_id, "eml"))?;
 
         // Metadata second: its presence in new/ is the commit point. On
@@ -489,7 +488,7 @@ impl SpoolWriter for DiskSpool {
                 v.push(b'\n');
                 v
             }) {
-            Ok(bytes) => write_durable(&meta_tmp, &bytes),
+            Ok(bytes) => crate::fsutil::write_durable(&meta_tmp, &bytes),
             Err(e) => Err(e),
         };
         if let Err(e) = meta_result {
@@ -571,7 +570,7 @@ impl SpoolQueue for DiskSpool {
             first_failure: Some(queued.first_failure.unwrap_or(now)),
             last_failure: Some(now),
         };
-        write_durable(
+        crate::fsutil::write_durable(
             &self.part(&queued.queue_id, "attempts"),
             record.to_string().as_bytes(),
         )?;
@@ -650,25 +649,6 @@ impl SpoolQueue for DiskSpool {
         }
         Ok(removed)
     }
-}
-
-/// Write `bytes` to a new private file at `path` (truncating any
-/// existing file), fsync it, and only then return: callers can rely on
-/// the bytes surviving a crash once this returns `Ok`.
-///
-/// # Errors
-///
-/// The file cannot be created, written, or fsynced. The error message
-/// names the path, and the caller decides whether partial state at
-/// `path` needs cleanup.
-fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = crate::fsutil::create_private_file(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    f.sync_all()
-        .with_context(|| format!("cannot fsync {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -942,7 +922,7 @@ mod tests {
             std::fs::write(path, b"x").unwrap();
         }
         let hour = std::time::Duration::from_secs(3600);
-        let now = jiff::Timestamp::now().as_second() as u64;
+        let now = crate::clock::unix_now();
 
         // Everything was just written: too young to sweep.
         assert!(spool.sweep_debris(now, hour).unwrap().is_empty());

@@ -310,7 +310,7 @@ RUST_LOG=info mailserv --config /etc/mailserv/mailserv.toml | jq   # or | bunyan
 ### Automated tests
 
 ```sh
-cargo test --workspace          # 347 tests, 1 ignored
+cargo test --workspace          # the full suite; 1 test is ignored
 cargo test -p dkim -- --ignored # the ignored one: fetches a real DKIM key over DoT
 cargo test -p spf               # one crate: smtp, spf, dkim, dmarc, mailparse, dns, mailserv
 ```
@@ -396,3 +396,5 @@ drill), see DEPLOYMENT.md Phase F.
 | `dns` | DNS wire codec and pipelined DNS-over-TLS client |
 | `dnsq` | DNS query CLI |
 | `smtp-client` | Demo SMTP client |
+
+claude --resume 60d1a57e-77ae-4534-92db-b43d4c1edf1c

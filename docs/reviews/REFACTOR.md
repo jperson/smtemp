@@ -534,3 +534,36 @@ B1 (`dns::Resolver`, AAAA), B2 (`smtp::server`, then `smtp::client`), B3
 Phases 1–3 don't change wire behaviour. Rerun the fuzz smoke targets after
 S3 (DNS codec) and B2 (state machine), and diff the session transcripts in
 `server/tests.rs` before and after.
+
+---
+
+## 11. Progress (2026-11-29, uncommitted working tree on `53be105`)
+
+Phases 0–2 are done. The suite passes (383 tests: the original 382 plus
+one new; 1 ignored). Clippy, rustfmt and rustdoc (`-D warnings`) are
+clean, and the fuzz workspace builds.
+
+| Item | Status |
+|---|---|
+| H1 broken links | Done: `docs/reviews/README.md` restored as an index pointing at history; PLAN §4 links fixed |
+| H2 stray `claude --resume` line | Done |
+| H3 stale test counts | Done (numbers removed) |
+| H4 PLAN §4 | Done: links this file |
+| CI | Done: one `checkout@v6`; new `doc` job (rustdoc was **not** clean as PLAN claimed: 4 private intra-doc links, fixed) |
+| W1 workspace dependencies | Done: shared versions and members in `[workspace.dependencies]` |
+| W2 workspace package/lints | Done: edition **2024** everywhere, fuzz included (`cargo fix --edition`; the 27 tail-expression drop-order sites reviewed, none releases a guard earlier; `rng.gen()` → `rand::random()`; nested `if let` collapsed into let-chains), `rust-version`, `publish = false`, `missing_docs` via `[workspace.lints]`; crate docs added to `dnsq`, `smtp-client` |
+| W3 unused/over-broad deps | Done: `dmarc` anyhow removed; `dns`/`smtp` no longer enable tokio `full`; spf's TLS dev-deps gone |
+| W4 per-crate `.gitignore` | Done (removed) |
+| D1 mock DoT resolver | Done: `dns::testing::MockDot` (feature `test-util`), used by dns, spf, mailserv |
+| D2 `write_durable` | Done: `fsutil::write_durable` |
+| D3 + A3 lock poisoning | Done: `mailserv/src/locks.rs`; authority no longer panics on poison |
+| D4 Unix time | Done: `mailserv/src/clock.rs` |
+| D7 `SessionConfig` literals | Done: `testutil::test_session(dns)` baseline |
+| D8 std reimplementations | Done |
+| §5 batch | Done: print-only tests now assert; checked casts in the DNS encoder and punycode; `use super::*` replaced; `refuse_async` → sync `spawn_refusal`; no-op `#[allow(dead_code)]` and `let _ = vec.write_all` removed |
+| S6 `spf::parser::parser` | Done: `spf::parser` |
+| A1 optional spool/sink | Done: required. Tests use `testutil::MemorySpool` and `HoldingSink` (fails every delivery, so mail stays queued, as `None` used to). New test: an accepted message is in the spool |
+| A2 reply kinds | **Partly**: the two mislabelled `454` replies fixed; `Control::reject`/`tempfail` debug-assert the reply class (5xx/4xx), so tests and CI fuzzing catch mismatches; repeated literals made consts. The typed `Reply` is deferred to Phase 4 (B2) |
+| S2 `UserSession` | **Partly**: 13 cloned config fields replaced by one `cfg` borrow. `AuthState` grouping and passing `mode` to `new()` not done |
+| W5, flake.nix, D5, D6 | Not done |
+| Phase 3 (B5, S1, S3, S4, S5, S7), Phase 4 | Not started |

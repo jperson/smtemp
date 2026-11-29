@@ -56,6 +56,27 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Write `bytes` to a new private file at `path` (truncating any
+/// existing file) and fsync it before returning: callers can rely on the
+/// bytes surviving a crash once this returns `Ok`.
+///
+/// # Errors
+///
+/// The file cannot be created, written, or fsynced. The error message
+/// names the path, and the caller decides whether partial state at
+/// `path` needs cleanup.
+pub fn write_durable(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::Write as _;
+    let mut f =
+        create_private_file(path).with_context(|| format!("cannot create {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("cannot fsync {}", path.display()))?;
+    Ok(())
+}
+
 /// Create `path` and any missing parent directories as private
 /// ([`PRIVATE_DIR_MODE`]) directories owned by `uid`:`gid`.
 ///

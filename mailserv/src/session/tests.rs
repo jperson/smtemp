@@ -15,7 +15,7 @@ impl UserSession<'_> {
             from.to_string(),
             None,
             None,
-            self.max_data,
+            self.cfg.max_data,
         ));
     }
 
@@ -63,25 +63,11 @@ fn mail_from_reply_maps_verdicts() {
 async fn per_ip_dns_limit_tempfails_each_stage() {
     let dns_limit = Arc::new(limit::DnsLimiter::new(1, Duration::from_millis(100)));
     let cfg = SessionConfig {
-        domain: "mail.test".to_string(),
-        max_data: 1024 * 1024,
-        auth: None,
-        authority: Arc::new(authority::StaticAuthority::new(vec![
-            "mail.test".to_string()
-        ])),
-        dns: Arc::new(dns::DnsClient::with_timeout(
+        dns_limit: Arc::clone(&dns_limit),
+        ..test_session(Arc::new(dns::DnsClient::with_timeout(
             "127.0.0.1".parse().unwrap(),
             Duration::from_millis(500),
-        )),
-        dns_limit: Arc::clone(&dns_limit),
-        eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-        shutdown: no_shutdown(),
-        spool: None,
-        sink: None,
-        deadline: None,
-        fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
-        storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
+        )))
     };
     let peer: SocketAddr = "192.0.2.7:40000".parse().unwrap();
     let mut session = UserSession::new(peer, false, &cfg);
@@ -230,25 +216,8 @@ async fn declared_size_is_checked_per_recipient() {
 #[tokio::test]
 async fn end_of_data_dns_deadline_tempfails() {
     let cfg = SessionConfig {
-        domain: "mail.test".to_string(),
-        max_data: 1024 * 1024,
-        auth: None,
-        authority: Arc::new(authority::StaticAuthority::new(vec![
-            "mail.test".to_string()
-        ])),
-        dns: spawn_silent_resolver().await,
-        dns_limit: Arc::new(limit::DnsLimiter::new(
-            limit::DEFAULT_DNS_PER_IP,
-            limit::DNS_LIMIT_WAIT,
-        )),
         eod_dns_deadline: Duration::from_millis(300),
-        shutdown: no_shutdown(),
-        spool: None,
-        sink: None,
-        deadline: None,
-        fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
-        storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
+        ..test_session(spawn_silent_resolver().await)
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
@@ -301,27 +270,7 @@ From: a@example.org\r\nSubject: t\r\n\r\nbody\r\n"
 /// resolver, never the live internet.
 #[tokio::test]
 async fn dkim_verdicts_do_not_leak_across_messages() {
-    let cfg = SessionConfig {
-        domain: "mail.test".to_string(),
-        max_data: 1024 * 1024,
-        auth: None,
-        authority: Arc::new(authority::StaticAuthority::new(vec![
-            "mail.test".to_string()
-        ])),
-        dns: spawn_mock_dmarc_resolver().await,
-        dns_limit: Arc::new(limit::DnsLimiter::new(
-            limit::DEFAULT_DNS_PER_IP,
-            limit::DNS_LIMIT_WAIT,
-        )),
-        eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-        shutdown: no_shutdown(),
-        spool: None,
-        sink: None,
-        deadline: None,
-        fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
-        storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
-    };
+    let cfg = test_session(spawn_mock_dmarc_resolver().await);
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
     // Simulate message 1 on this connection: a genuinely verified
@@ -357,27 +306,7 @@ async fn dkim_verdicts_do_not_leak_across_messages() {
 /// as if the domain published no policy.
 #[tokio::test]
 async fn dmarc_lookup_failure_defers_instead_of_delivering() {
-    let cfg = SessionConfig {
-        domain: "mail.test".to_string(),
-        max_data: 1024 * 1024,
-        auth: None,
-        authority: Arc::new(authority::StaticAuthority::new(vec![
-            "mail.test".to_string()
-        ])),
-        dns: spawn_mock_dmarc_resolver_with(2).await,
-        dns_limit: Arc::new(limit::DnsLimiter::new(
-            limit::DEFAULT_DNS_PER_IP,
-            limit::DNS_LIMIT_WAIT,
-        )),
-        eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-        shutdown: no_shutdown(),
-        spool: None,
-        sink: None,
-        deadline: None,
-        fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
-        storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
-    };
+    let cfg = test_session(spawn_mock_dmarc_resolver_with(2).await);
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
     session.begin("x@attacker.example");
     session.t().data = b"From: ceo@victim.example\r\nSubject: spoof\r\n\r\nbody\r\n".to_vec();
@@ -550,11 +479,12 @@ async fn auth_is_a_submission_feature() {
         AUTH_REQUIRED
     );
     assert!(sub.txn.is_none());
-    assert!(sub
-        .auth("PLAIN", Some(right.as_bytes()))
-        .await
-        .reply()
-        .starts_with(b"235 "));
+    assert!(
+        sub.auth("PLAIN", Some(right.as_bytes()))
+            .await
+            .reply()
+            .starts_with(b"235 ")
+    );
 }
 
 /// MAIL FROM of an authenticated session is limited to the login's
@@ -583,10 +513,11 @@ async fn authenticated_mail_from_must_be_granted() {
     }
     assert!(s.mail_from("<ALICE@example.org>").await.is_accept());
     s.clear_envelope();
-    assert!(s
-        .mail_from("<anything@alice.example> SIZE=10")
-        .await
-        .is_accept());
+    assert!(
+        s.mail_from("<anything@alice.example> SIZE=10")
+            .await
+            .is_accept()
+    );
     s.clear_envelope();
 
     // carol can authenticate but has no grants: fail closed.
@@ -722,6 +653,39 @@ async fn authenticated_granted_sender_headers_and_reply_to_stay_allowed() {
     }
 }
 
+/// A `250` at end of data means the message is in the spool: the reply
+/// can't be sent for a message that wasn't stored. (A session used to be
+/// able to run without a spool, answer `250` and drop the message.)
+#[tokio::test]
+async fn accepted_message_is_spooled_with_its_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Arc::new(MemorySpool::default());
+    let mut cfg = session_cfg(dir.path());
+    cfg.dns = spawn_nxdomain_resolver().await;
+    // The default sink holds mail, so the message is still queued below.
+    cfg.spool = spool.clone();
+
+    let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+    s.authenticated = Some("alice".into());
+    assert!(s.mail_from("<alice@example.org>").await.is_accept());
+    assert!(s.rcpt_to("<a@small.example>").await.is_accept());
+    for line in ["From: alice@example.org\r\n", "\r\n", "body\r\n"] {
+        assert!(matches!(
+            s.recv_data(line.as_bytes()).await,
+            smtp::DataControl::Continue
+        ));
+    }
+    assert_eq!(s.end_data().await.into_reply(), UserSession::OK.to_vec());
+
+    let stored = spool.messages();
+    assert_eq!(stored.len(), 1, "exactly one message spooled");
+    let (meta, payload) = &stored[0];
+    assert_eq!(meta.mail_from.as_deref(), Some("alice@example.org"));
+    assert_eq!(meta.rcpt_to.len(), 1);
+    assert_eq!(meta.rcpt_to[0].address, "a@small.example");
+    assert!(payload.ends_with(b"\r\nbody\r\n"), "the body is stored");
+}
+
 /// The message is refused at end-of-data with 550 before any DNS
 /// work, and the transaction is cleared.
 #[tokio::test]
@@ -752,7 +716,7 @@ async fn too_many_header_fields_are_refused_before_dns() {
     let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
     s.begin("a@evil.example");
     let mut data = b"From: a@evil.example\r\n".to_vec();
-    data.extend_from_slice(&b"a:b\r\n".repeat(MAX_HEADER_FIELDS));
+    data.extend_from_slice(&b"a:b\r\n".repeat(crate::headers::MAX_HEADER_FIELDS));
     data.extend_from_slice(b"\r\nbody\r\n");
     s.t().data = data;
     assert_eq!(s.end_data().await.into_reply(), TOO_MANY_HEADER_FIELDS);
@@ -826,7 +790,7 @@ async fn mailbox_quota_defers_only_the_full_recipient() {
     sink.deliver(&rcpt("b@small.example"), "q-1", &[b'x'; 50])
         .unwrap();
     let cfg = SessionConfig {
-        sink: Some(Arc::new(sink)),
+        sink: Arc::new(sink),
         storage: Arc::new(crate::quota::StorageLimits {
             mailbox_quota: Some(100),
             ..crate::quota::StorageLimits::unlimited()
@@ -877,7 +841,7 @@ async fn catch_all_copies_share_one_quota() {
     let sink = delivery::MaildirSink::open(dir.path().join("maildir")).unwrap();
     let cfg = SessionConfig {
         authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
-        sink: Some(Arc::new(sink)),
+        sink: Arc::new(sink),
         storage: Arc::new(crate::quota::StorageLimits {
             mailbox_quota: Some(5000),
             ..crate::quota::StorageLimits::unlimited()
@@ -949,10 +913,8 @@ async fn a_lied_declared_size_still_defeats_one_mailbox_quota() {
     let quota = 5_000;
     let cfg = SessionConfig {
         authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
-        sink: Some(Arc::new(sink)),
-        spool: Some(Arc::new(
-            spool::DiskSpool::open(dir.path().join("spool"), None).unwrap(),
-        )),
+        sink: Arc::new(sink),
+        spool: Arc::new(spool::DiskSpool::open(dir.path().join("spool"), None).unwrap()),
         // No policy anywhere, so an accepted message is delivered.
         dns: spawn_nxdomain_resolver().await,
         storage: Arc::new(crate::quota::StorageLimits {
@@ -1036,7 +998,7 @@ async fn spool_metadata_does_not_grow_with_the_from_domain() {
             // The policy walk's last candidate is the domain's two-label
             // suffix, which the sender chooses, so a record is found and
             // `from_domain` is kept.
-            ("_dmarc.attacker.example", 16) => MockAnswer::Txt("v=DMARC1; p=none"),
+            ("_dmarc.attacker.example", 16) => MockAnswer::txt("v=DMARC1; p=none"),
             _ => MockAnswer::Rcode(3),
         },
         Duration::from_secs(5),
@@ -1046,7 +1008,7 @@ async fn spool_metadata_does_not_grow_with_the_from_domain() {
     let spool_dir = dir.path().join("spool");
     let cfg = SessionConfig {
         dns,
-        spool: Some(Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap())),
+        spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
         ..size_limit_session(dir.path())
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
@@ -1145,7 +1107,7 @@ async fn authority_quota_overrides_the_server_default() {
     }
     let cfg = SessionConfig {
         authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
-        sink: Some(Arc::new(sink)),
+        sink: Arc::new(sink),
         storage: Arc::new(crate::quota::StorageLimits {
             mailbox_quota: Some(1000),
             ..crate::quota::StorageLimits::unlimited()
@@ -1237,9 +1199,9 @@ async fn refused_recipients_are_limited_per_ip() {
 async fn bounces_align_through_the_helo_identity() {
     let dns = spawn_mock_resolver(
         |name, qtype| match (name, qtype) {
-            (n, 16) if n.starts_with("_dmarc.") => MockAnswer::Txt("v=DMARC1; p=reject"),
+            (n, 16) if n.starts_with("_dmarc.") => MockAnswer::txt("v=DMARC1; p=reject"),
             ("mta.bounce-example.org" | "mta.other-example.org", 16) => {
-                MockAnswer::Txt("v=spf1 ip4:127.0.0.1 -all")
+                MockAnswer::txt("v=spf1 ip4:127.0.0.1 -all")
             }
             _ => MockAnswer::Rcode(3),
         },
@@ -1283,7 +1245,7 @@ async fn stored_message_carries_our_verdicts_only() {
     let spool_dir = dir.path().join("spool");
     let cfg = SessionConfig {
         dns: spawn_nxdomain_resolver().await,
-        spool: Some(Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap())),
+        spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
         ..size_limit_session(dir.path())
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
@@ -1335,7 +1297,7 @@ From: ceo@victim.example\r\nSubject: s\r\n\r\nbody\r\n";
     for (key_rcode, expect_temp) in [(2u8, true), (3u8, false)] {
         let dns = spawn_mock_resolver(
             move |name, qtype| match (name, qtype) {
-                (n, 16) if n.starts_with("_dmarc.") => MockAnswer::Txt("v=DMARC1; p=reject"),
+                (n, 16) if n.starts_with("_dmarc.") => MockAnswer::txt("v=DMARC1; p=reject"),
                 ("sel._domainkey.victim.example", 16) => MockAnswer::Rcode(key_rcode),
                 _ => MockAnswer::Rcode(3),
             },
@@ -1407,7 +1369,7 @@ async fn a_leading_continuation_cannot_extend_our_verdict_headers() {
     let spool_dir = dir.path().join("spool");
     let cfg = SessionConfig {
         dns: spawn_nxdomain_resolver().await,
-        spool: Some(Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap())),
+        spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
         ..size_limit_session(dir.path())
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
@@ -1455,7 +1417,7 @@ async fn a_leading_continuation_cannot_extend_the_display_name_warning() {
     let spool_dir = dir.path().join("spool");
     let cfg = SessionConfig {
         dns: spawn_nxdomain_resolver().await,
-        spool: Some(Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap())),
+        spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
         ..size_limit_session(dir.path())
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
@@ -1497,7 +1459,7 @@ async fn a_leading_continuation_cannot_extend_the_display_name_warning() {
 async fn a_mail_from_domain_that_cannot_be_looked_up_is_not_spf_checked() {
     let dns = spawn_mock_resolver(
         |name, qtype| match (name, qtype) {
-            ("paypal.com", 16) => MockAnswer::Txt("v=spf1 -all"),
+            ("paypal.com", 16) => MockAnswer::txt("v=spf1 -all"),
             _ => MockAnswer::Rcode(3),
         },
         Duration::from_secs(5),
@@ -1545,7 +1507,7 @@ async fn a_forged_verdict_cannot_hide_in_a_continuation_line() {
     let spool_dir = dir.path().join("spool");
     let cfg = SessionConfig {
         dns: spawn_nxdomain_resolver().await,
-        spool: Some(Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap())),
+        spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
         ..size_limit_session(dir.path())
     };
     let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
@@ -1659,7 +1621,7 @@ async fn sp_policy_verdict(cfg: &SessionConfig, from: &str) -> smtp::Control {
 async fn a_subdomain_policy_applies_whatever_the_from_domain_spelling() {
     let dns = spawn_mock_resolver(
         |name, qtype| match (name, qtype) {
-            ("_dmarc.paypal.com", 16) => MockAnswer::Txt("v=DMARC1; p=none; sp=reject"),
+            ("_dmarc.paypal.com", 16) => MockAnswer::txt("v=DMARC1; p=none; sp=reject"),
             _ => MockAnswer::Rcode(3),
         },
         Duration::from_secs(5),
@@ -1698,9 +1660,9 @@ async fn the_session_record_stays_bounded_across_messages() {
     let cfg = SessionConfig {
         dns: spawn_mock_resolver(
             |name, qtype| match (name, qtype) {
-                (n, 16) if n.starts_with("_dmarc.") => MockAnswer::Txt("v=DMARC1; p=none"),
+                (n, 16) if n.starts_with("_dmarc.") => MockAnswer::txt("v=DMARC1; p=none"),
                 (n, 16) if n.ends_with("._domainkey.x.example") => {
-                    MockAnswer::Txt("v=DKIM1; k=rsa; p=AAAA")
+                    MockAnswer::txt("v=DKIM1; k=rsa; p=AAAA")
                 }
                 _ => MockAnswer::Rcode(3),
             },
@@ -1761,9 +1723,7 @@ async fn catch_all_recipients_fit_the_default_quota() {
     cfg.max_data = max_data;
     cfg.authority = Arc::new(authority::FileAuthority::open(&path).unwrap());
     cfg.dns = spawn_nxdomain_resolver().await;
-    cfg.sink = Some(Arc::new(
-        delivery::MaildirSink::open(dir.path().join("maildir")).unwrap(),
-    ));
+    cfg.sink = Arc::new(delivery::MaildirSink::open(dir.path().join("maildir")).unwrap());
     cfg.storage = Arc::new(crate::quota::StorageLimits {
         mailbox_quota: Some(max_data as u64),
         ..crate::quota::StorageLimits::unlimited()

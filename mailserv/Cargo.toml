@@ -1,36 +1,42 @@
 [package]
 name = "mailserv"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.86"
-clap = { version = "4.5.15", features = ["derive"] }
-tokio = { version = "1.39.2", features = ["full"] }
-dns = { path = "../dns" }
-smtp = { path = "../smtp" }
-spf = { path = "../spf" }
-dkim = { path = "../dkim" }
-dmarc = { path = "../dmarc" }
-mailparse = { path = "../mailparse" }
-base64 = "0.22.1"
-tokio-rustls = "0.26"
+anyhow.workspace = true
+argon2 = { version = "0.5", features = ["std"] }
+base64.workspace = true
+clap.workspace = true
+dkim.workspace = true
+dmarc.workspace = true
+dns.workspace = true
+jiff.workspace = true
+libc = "0.2"
+mailparse.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smtp.workspace = true
+spf.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
+toml = "0.8"
 tracing = "0.1.40"
-tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 tracing-appender = "0.2.3"
 tracing-bunyan-formatter = "0.3.9"
+tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 uuid = { version = "1.10.0", features = ["v4", "fast-rng", "serde"] }
-sha2 = "0.10.8"
-jiff = { workspace = true }
-libc = "0.2"
-thiserror = { workspace = true }
-serde = { version = "1.0.210", features = ["derive"] }
-toml = "0.8"
-serde_json = "1.0.128"
-argon2 = { version = "0.5", features = ["std"] }
 
 [dev-dependencies]
-rcgen = "0.13"
+dns = { workspace = true, features = ["test-util"] }
+rcgen.workspace = true
 tempfile = "3"
 # Paused-time tests (AUTH check-slot wait, AUDIT P9); test builds only.
-tokio = { version = "1.39.2", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

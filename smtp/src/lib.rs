@@ -4,7 +4,6 @@
 //! dot-unstuffing); the [`SmtpSession`] implementor owns *what this server
 //! is* (policy: every reply and every accept/reject decision, expressed as
 //! [`Control`] verdicts that bind the state machine).
-#![warn(missing_docs)]
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -12,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout_at};
 
 /// What the session policy decided about a command: the reply to send to
 /// the client, and whether the protocol state machine is allowed to
@@ -54,14 +53,28 @@ impl Control {
         Control::Accept(reply.into())
     }
 
-    /// Build a [`Control::Reject`].
+    /// Build a [`Control::Reject`]. The reply must be a 5xx reply
+    /// (checked in debug builds).
     pub fn reject(reply: impl Into<Vec<u8>>) -> Self {
-        Control::Reject(reply.into())
+        let reply = reply.into();
+        debug_assert!(
+            reply.first() == Some(&b'5'),
+            "Control::reject needs a 5xx reply, got {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        Control::Reject(reply)
     }
 
-    /// Build a [`Control::Tempfail`].
+    /// Build a [`Control::Tempfail`]. The reply must be a 4xx reply
+    /// (checked in debug builds).
     pub fn tempfail(reply: impl Into<Vec<u8>>) -> Self {
-        Control::Tempfail(reply.into())
+        let reply = reply.into();
+        debug_assert!(
+            reply.first() == Some(&b'4'),
+            "Control::tempfail needs a 4xx reply, got {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        Control::Tempfail(reply)
     }
 
     /// Build a [`Control::Upgrade`] (STARTTLS pause).
@@ -306,14 +319,6 @@ async fn drain_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// Returns whether `a` and `b` are equal, ignoring ASCII case.
-fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.eq_ignore_ascii_case(y))
-}
-
 /// Decode the base64 AUTH token `input` (surrounding whitespace ignored).
 /// The special initial response `=` means an empty response (RFC 4954
 /// Section 4).
@@ -359,19 +364,6 @@ fn split_verb(content: &[u8]) -> (&[u8], Option<&[u8]>) {
         Some(i) => (&content[..i], Some(&content[i + 1..])),
         None => (content, None),
     }
-}
-
-/// Returns `bytes` with trailing ASCII whitespace (SP, HTAB, LF, FF, CR)
-/// removed.
-fn trim_ascii_end(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 /// The protocol side of an SMTP session: the state machine, command
@@ -778,7 +770,7 @@ pub trait SmtpSession {
                 // greeted (RFC 5321 Section 4.1.1.5): the next MAIL needs no
                 // new EHLO. Unreachable in Data/Discard (handled above —
                 // mid-DATA, RSET is message data).
-                (_, v) if eq_ignore_ascii_case(v, b"rset") => {
+                (_, v) if v.eq_ignore_ascii_case(b"rset") => {
                     let next = match state {
                         SmtpState::Idle => SmtpState::Idle,
                         SmtpState::Auth(return_to) => (**return_to).clone(),
@@ -786,21 +778,19 @@ pub trait SmtpSession {
                     };
                     (self.reset().await.into_reply(), next)
                 }
-                (_, v) if eq_ignore_ascii_case(v, b"quit") => {
-                    (Self::QUIT.to_vec(), SmtpState::Quit)
-                }
+                (_, v) if v.eq_ignore_ascii_case(b"quit") => (Self::QUIT.to_vec(), SmtpState::Quit),
 
                 (&SmtpState::Idle | &SmtpState::Ready, v)
-                    if eq_ignore_ascii_case(v, b"helo") || eq_ignore_ascii_case(v, b"ehlo") =>
+                    if v.eq_ignore_ascii_case(b"helo") || v.eq_ignore_ascii_case(b"ehlo") =>
                 {
                     match arg
-                        .map(trim_ascii_end)
+                        .map(<[u8]>::trim_ascii_end)
                         .and_then(|a| std::str::from_utf8(a).ok())
                     {
                         // RFC 5321 Section 4.1.1.1: a domain argument is
                         // required. Commands must be ASCII.
                         Some(arg) if !arg.is_empty() => {
-                            match self.helo(eq_ignore_ascii_case(v, b"ehlo"), arg).await {
+                            match self.helo(v.eq_ignore_ascii_case(b"ehlo"), arg).await {
                                 Control::Accept(reply) => (reply, SmtpState::Ready),
                                 refused => (refused.into_reply(), SmtpState::Idle),
                             }
@@ -813,7 +803,7 @@ pub trait SmtpSession {
                 // or Discard state the verb is message data, which is the
                 // RFC-correct response to a mid-transfer upgrade attempt.
                 (&SmtpState::Idle | &SmtpState::Ready, v)
-                    if eq_ignore_ascii_case(v, b"starttls") =>
+                    if v.eq_ignore_ascii_case(b"starttls") =>
                 {
                     match self.starttls().await {
                         Control::Upgrade(reply) => (reply, SmtpState::TlsHandshake),
@@ -823,13 +813,13 @@ pub trait SmtpSession {
 
                 // AUTH (RFC 4954): the verb carries the SASL mechanism and
                 // the optional base64 initial response.
-                (&SmtpState::Idle | &SmtpState::Ready, v) if eq_ignore_ascii_case(v, b"auth") => {
-                    let (mechanism, initial) = match arg.map(trim_ascii_end) {
+                (&SmtpState::Idle | &SmtpState::Ready, v) if v.eq_ignore_ascii_case(b"auth") => {
+                    let (mechanism, initial) = match arg.map(<[u8]>::trim_ascii_end) {
                         Some(arg) => match arg.iter().position(|&b| b == b' ') {
                             Some(i) => (
                                 &arg[..i],
                                 Some(
-                                    std::str::from_utf8(trim_ascii_end(&arg[i + 1..]))
+                                    std::str::from_utf8(arg[i + 1..].trim_ascii_end())
                                         .unwrap_or("")
                                         .as_bytes(),
                                 ),
@@ -869,7 +859,7 @@ pub trait SmtpSession {
                     }
                 }
 
-                (&SmtpState::Ready, v) if eq_ignore_ascii_case(v, b"mail") => {
+                (&SmtpState::Ready, v) if v.eq_ignore_ascii_case(b"mail") => {
                     match Self::envelope_arg(arg, b"from:") {
                         Ok(path) => {
                             let control = self.mail_from(path).await;
@@ -880,7 +870,7 @@ pub trait SmtpSession {
                     }
                 }
 
-                (&SmtpState::Ready, v) if eq_ignore_ascii_case(v, b"rcpt") => {
+                (&SmtpState::Ready, v) if v.eq_ignore_ascii_case(b"rcpt") => {
                     match Self::envelope_arg(arg, b"to:") {
                         Ok(path) => {
                             let control = self.rcpt_to(path).await;
@@ -891,7 +881,7 @@ pub trait SmtpSession {
                     }
                 }
 
-                (&SmtpState::Ready, v) if eq_ignore_ascii_case(v, b"data") => {
+                (&SmtpState::Ready, v) if v.eq_ignore_ascii_case(b"data") => {
                     match self.start_data().await {
                         Control::Accept(reply) => (reply, SmtpState::Data),
                         refused => (refused.into_reply(), SmtpState::Ready),
@@ -901,10 +891,10 @@ pub trait SmtpSession {
                 // RFC 5321 §4.1.4: these may be used at any time outside
                 // DATA, before HELO/EHLO too.
                 (&SmtpState::Idle | &SmtpState::Ready, v)
-                    if eq_ignore_ascii_case(v, b"vrfy")
-                        || eq_ignore_ascii_case(v, b"noop")
-                        || eq_ignore_ascii_case(v, b"help")
-                        || eq_ignore_ascii_case(v, b"expn") =>
+                    if v.eq_ignore_ascii_case(b"vrfy")
+                        || v.eq_ignore_ascii_case(b"noop")
+                        || v.eq_ignore_ascii_case(b"help")
+                        || v.eq_ignore_ascii_case(b"expn") =>
                 {
                     (Self::OK.to_vec(), state.clone())
                 }
@@ -912,9 +902,9 @@ pub trait SmtpSession {
                 // A transaction command before HELO/EHLO is a sequencing
                 // error (503), not an unknown command (500).
                 (&SmtpState::Idle, v)
-                    if eq_ignore_ascii_case(v, b"mail")
-                        || eq_ignore_ascii_case(v, b"rcpt")
-                        || eq_ignore_ascii_case(v, b"data") =>
+                    if v.eq_ignore_ascii_case(b"mail")
+                        || v.eq_ignore_ascii_case(b"rcpt")
+                        || v.eq_ignore_ascii_case(b"data") =>
                 {
                     (Self::NEED_HELO.to_vec(), SmtpState::Idle)
                 }
@@ -946,10 +936,10 @@ pub trait SmtpSession {
         let Some(arg) = arg else {
             return Err(Self::SYNTAX_ERR.to_vec());
         };
-        if arg.len() < prefix.len() || !eq_ignore_ascii_case(&arg[..prefix.len()], prefix) {
+        if arg.len() < prefix.len() || !arg[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return Err(Self::UNKNOWN.to_vec());
         }
-        let path = match std::str::from_utf8(trim_ascii_end(&arg[prefix.len()..])) {
+        let path = match std::str::from_utf8(arg[prefix.len()..].trim_ascii_end()) {
             Ok(path) => path,
             Err(_) => return Err(Self::SYNTAX_ERR.to_vec()),
         };
@@ -1029,7 +1019,7 @@ mod tests {
             }
             match self.offer_tls.take() {
                 Some(reply) => Control::upgrade(reply),
-                None => Control::reject(b"454 4.7.0 TLS not available\r\n"),
+                None => Control::tempfail(b"454 4.7.0 TLS not available\r\n"),
             }
         }
 
@@ -1141,10 +1131,10 @@ mod tests {
 
         fn do_recv_data(&mut self, line: &[u8]) -> DataControl {
             self.received_bytes += line.len();
-            if let Some(limit) = self.data_limit {
-                if self.received_bytes > limit {
-                    return DataControl::Abort(b"552 5.3.4 too big\r\n".to_vec());
-                }
+            if let Some(limit) = self.data_limit
+                && self.received_bytes > limit
+            {
+                return DataControl::Abort(b"552 5.3.4 too big\r\n".to_vec());
             }
             self.data_lines.push(line.to_vec());
             DataControl::Continue
@@ -1173,10 +1163,10 @@ mod tests {
         }
 
         async fn shutdown_signal(&self) {
-            if let Some(mut rx) = self.shutdown.clone() {
-                if rx.wait_for(|&down| down).await.is_ok() {
-                    return;
-                }
+            if let Some(mut rx) = self.shutdown.clone()
+                && rx.wait_for(|&down| down).await.is_ok()
+            {
+                return;
             }
             std::future::pending::<()>().await
         }

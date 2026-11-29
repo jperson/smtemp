@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
 use crate::authority::RecipientResolver as _;
 use crate::config::Config;
-use crate::session::{ListenerMode, SessionConfig, UserSession, END_OF_DATA_DNS_DEADLINE};
+use crate::session::{END_OF_DATA_DNS_DEADLINE, ListenerMode, SessionConfig, UserSession};
 use crate::tls::{build_tls_acceptor, load_resolver_ca, tls_handshake};
 use crate::{auth, authority, delivery, fsutil, limit, privdrop, quota, spool};
 use smtp::SmtpSession as _;
@@ -221,15 +221,15 @@ pub(crate) async fn run(config: Config) -> Result<()> {
 
     // A SIGHUP reload re-reads the credentials file as the current user;
     // say now if that will fail, rather than at the first revocation.
-    if let Some(path) = &config.auth_users_file {
-        if std::fs::File::open(path).is_err() {
-            warn!(
-                file = %path,
-                "the credentials file isn't readable after dropping privileges, so SIGHUP \
-                 can't reload it (logins change only on restart); make it root:<service group> \
-                 mode 0640 to allow reloads"
-            );
-        }
+    if let Some(path) = &config.auth_users_file
+        && std::fs::File::open(path).is_err()
+    {
+        warn!(
+            file = %path,
+            "the credentials file isn't readable after dropping privileges, so SIGHUP \
+             can't reload it (logins change only on restart); make it root:<service group> \
+             mode 0640 to allow reloads"
+        );
     }
 
     // The recipient authority: a JSON file when configured — the
@@ -480,12 +480,11 @@ pub(crate) async fn run(config: Config) -> Result<()> {
             Ok(permit) => permit,
             Err(_) => {
                 warn!(peer = %peer, "connection refused: server at capacity");
-                refuse_async(
+                spawn_refusal(
                     stream,
                     b"421 4.7.0 Service not available, try again later\r\n",
                     &refuse_capacity,
-                )
-                .await;
+                );
                 continue;
             }
         };
@@ -497,7 +496,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
             Ok(slot) => slot,
             Err(reason) => {
                 warn!(peer = %peer, "connection refused: per-IP limit reached");
-                refuse_async(stream, reason.reply(), &refuse_capacity).await;
+                spawn_refusal(stream, reason.reply(), &refuse_capacity);
                 drop(permit);
                 continue;
             }
@@ -515,8 +514,8 @@ pub(crate) async fn run(config: Config) -> Result<()> {
             dns_limit: dns_limit.clone(),
             eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
             shutdown: shutdown_rx.clone(),
-            spool: Some(spool.clone()),
-            sink: Some(sink.clone()),
+            spool: spool.clone(),
+            sink: sink.clone(),
             deadline: Some(deadline),
             fast_path: Arc::clone(&fast_path),
             storage: Arc::clone(&storage),
@@ -604,7 +603,7 @@ impl ShutdownSignals {
     ///
     /// The OS refuses to install a signal handler.
     fn new() -> Result<Self> {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         Ok(ShutdownSignals {
             term: signal(SignalKind::terminate())?,
             int: signal(SignalKind::interrupt())?,
@@ -688,7 +687,7 @@ pub(crate) fn reload_credentials(auth: Option<Arc<auth::AuthConfig>>) {
 /// burst of refusals never stalls the accept loop. Bounded by the
 /// `capacity` permit pool; when it is saturated the socket is closed
 /// without the courtesy reply.
-pub(crate) async fn refuse_async(
+pub(crate) fn spawn_refusal(
     stream: TcpStream,
     reply: &[u8],
     capacity: &Arc<tokio::sync::Semaphore>,
@@ -716,7 +715,7 @@ const REFUSE_DRAIN_BUF: usize = 8 * 1024;
 /// close — dropping a socket with unread inbound data makes Linux send
 /// RST, which discards the client's pending receive buffer (it would
 /// never see the 421). Failures are ignored — the connection is being
-/// dropped anyway. Runs only in spawned tasks (see [`refuse_async`]).
+/// dropped anyway. Runs only in spawned tasks (see [`spawn_refusal`]).
 /// The drain discards into a fixed [`REFUSE_DRAIN_BUF`] buffer, so a
 /// refusal's memory is O(1) however much the peer sends.
 pub(crate) async fn refuse(stream: TcpStream, reply: &[u8]) {

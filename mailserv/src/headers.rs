@@ -283,7 +283,7 @@ const MAX_LOCAL_PART_LEN: usize = 256;
 /// The `(local-part, domain)` of one cleaned mailbox (comments removed,
 /// quoted strings blanked): the addr-spec inside `<...>` when present,
 /// otherwise the whole mailbox. Returns `None` unless the local-part is
-/// non-empty and at most [`MAX_LOCAL_PART_LEN`] octets, and the domain is
+/// non-empty and at most `MAX_LOCAL_PART_LEN` octets, and the domain is
 /// plausible and within a DNS name's length. The domain is lowercased.
 pub fn mailbox_address(mailbox: &[u8]) -> Option<(String, String)> {
     let addr = match mailbox.iter().position(|&b| b == b'<') {
@@ -356,7 +356,7 @@ use std::borrow::Cow;
 ///   here, but once prepended to they would continue *our* last header
 ///   (AUDIT_20261126 R1);
 /// * continuation lines that read, after their leading whitespace, as one
-///   of [`OUR_VERDICT_HEADERS`] (`Name:`, case-insensitive). They are
+///   of `OUR_VERDICT_HEADERS` (`Name:`, case-insensitive). They are
 ///   part of the field above, so field stripping keeps them, but a reader
 ///   that splits header lines would see our verdict there (R7).
 ///
@@ -511,7 +511,7 @@ pub struct Claims {
 /// so at most [`MAX_CLAIMS`] are kept. An over-long claim is kept, cut,
 /// rather than dropped: no domain is that long, but a reader shown
 /// `ceo@paypal.com.aaaa…` still sees `paypal.com`. Which ones are kept
-/// when there are more is in [`claimed_domains`]; no choice of a fixed
+/// when there are more is in `claimed_domains`; no choice of a fixed
 /// number from a list the sender writes can be relied on to keep the one
 /// that matters, so a cut list says so ([`Claims::truncated`]). Real mail
 /// names one or two other domains at most; a cut list is a verdict of its
@@ -600,7 +600,7 @@ fn address_domains(text: &[u8]) -> Vec<String> {
 /// character before it and a domain of letters, digits, `-` and `.` (with
 /// at least one dot) after.
 fn for_each_address_domain(text: &[u8], mut found: impl FnMut(String)) {
-    for (at, _) in text.iter().enumerate().filter(|(_, &b)| b == b'@') {
+    for (at, _) in text.iter().enumerate().filter(|&(_, &b)| b == b'@') {
         let before_ok = at > 0 && !text[at - 1].is_ascii_whitespace() && text[at - 1] != b'<';
         if !before_ok {
             continue;
@@ -638,12 +638,12 @@ fn decode_encoded_words(value: &[u8]) -> Vec<u8> {
     let mut closer = NextCloser::new(value);
     let mut i = 0;
     while i < value.len() {
-        if value[i..].starts_with(b"=?") {
-            if let Some((decoded, end)) = decode_one_word(value, i, &mut closer) {
-                out.extend_from_slice(&decoded);
-                i = end;
-                continue;
-            }
+        if value[i..].starts_with(b"=?")
+            && let Some((decoded, end)) = decode_one_word(value, i, &mut closer)
+        {
+            out.extend_from_slice(&decoded);
+            i = end;
+            continue;
         }
         out.push(value[i]);
         i += 1;

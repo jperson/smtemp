@@ -23,7 +23,6 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -190,7 +189,7 @@ impl DeliverySink for MaildirSink {
         // size. The other found the copy already delivered (identical
         // bytes), which is success, as above.
         let staged = tmp.join(format!("{filename}.{}", uuid::Uuid::new_v4().simple()));
-        if let Err(e) = write_durable(&staged, message) {
+        if let Err(e) = crate::fsutil::write_durable(&staged, message) {
             let _ = std::fs::remove_file(&staged);
             return Err(e);
         }
@@ -218,7 +217,7 @@ impl DeliverySink for MaildirSink {
         // Keep a cached size current, so a burst of deliveries is counted
         // before the next scan; only by the attempt that created the copy.
         if created {
-            let mut cache = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = crate::locks::lock(&self.usage);
             if let Some((_, bytes)) = cache.get_mut(&maildir) {
                 *bytes = bytes.saturating_add(message.len() as u64);
             }
@@ -255,7 +254,7 @@ impl DeliverySink for MaildirSink {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
                             return Err(e)
-                                .with_context(|| format!("cannot remove {}", file.display()))
+                                .with_context(|| format!("cannot remove {}", file.display()));
                         }
                     }
                 }
@@ -270,17 +269,17 @@ impl DeliverySink for MaildirSink {
         let maildir = self.root.join(&domain).join(&local);
         let now = Instant::now();
         {
-            let cache = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(at, bytes)) = cache.get(&maildir) {
-                if now.duration_since(at) < USAGE_CACHE_TTL {
-                    return Ok(bytes);
-                }
+            let cache = crate::locks::lock(&self.usage);
+            if let Some(&(at, bytes)) = cache.get(&maildir)
+                && now.duration_since(at) < USAGE_CACHE_TTL
+            {
+                return Ok(bytes);
             }
         }
         // Scan without holding the lock; a delivery racing the scan is
         // counted by the next one.
         let bytes = Self::scan(&maildir)?;
-        let mut cache = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = crate::locks::lock(&self.usage);
         if cache.len() >= USAGE_CACHE_ENTRIES {
             cache.retain(|_, (at, _)| now.duration_since(*at) < USAGE_CACHE_TTL);
             if cache.len() >= USAGE_CACHE_ENTRIES {
@@ -381,24 +380,6 @@ fn address_tag(recipient: &str) -> String {
         let _ = write!(tag, "{b:02x}");
     }
     tag
-}
-
-/// Write `bytes` to a new private file at `path` (truncating any
-/// existing file) and fsync before returning: callers can rely on the
-/// bytes surviving a crash once this returns `Ok`.
-///
-/// # Errors
-///
-/// The file cannot be created, written, or fsynced; the error message
-/// names the path.
-fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = crate::fsutil::create_private_file(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    f.sync_all()
-        .with_context(|| format!("cannot fsync {}", path.display()))?;
-    Ok(())
 }
 
 /// Format `ts` (in UTC) as an RFC 5322 date-time for the `Received:`
@@ -631,14 +612,6 @@ pub fn retry_delay(attempts: u32) -> Duration {
     RETRY_BASE.saturating_mul(1u32 << doublings).min(RETRY_MAX)
 }
 
-/// Returns the current time in seconds since the Unix epoch (0 if the
-/// clock is before the epoch).
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Run one pass of the queue drain over `spool` into `sink` at the
 /// current time. See [`drain_at`] for the behavior, return value and
 /// errors.
@@ -664,11 +637,11 @@ pub fn sweep_sink_debris(sink: &dyn DeliverySink, now: u64) -> usize {
 
 /// [`sweep_sink_debris`] now.
 pub fn sweep_sink_debris_now(sink: &dyn DeliverySink) -> usize {
-    sweep_sink_debris(sink, unix_now())
+    sweep_sink_debris(sink, crate::clock::unix_now())
 }
 
 pub fn drain_once(spool: &dyn SpoolQueue, sink: &dyn DeliverySink) -> Result<DrainStats> {
-    drain_at(spool, sink, unix_now())
+    drain_at(spool, sink, crate::clock::unix_now())
 }
 
 /// Run one pass of the queue drain over `spool` into `sink` at `now`
@@ -715,11 +688,11 @@ pub fn drain_at(spool: &dyn SpoolQueue, sink: &dyn DeliverySink, now: u64) -> Re
     }
     for queued in spool.list()? {
         let meta = &queued.meta;
-        if let Some(last) = queued.last_failure {
-            if now < last.saturating_add(retry_delay(queued.attempts).as_secs()) {
-                stats.deferred += 1;
-                continue;
-            }
+        if let Some(last) = queued.last_failure
+            && now < last.saturating_add(retry_delay(queued.attempts).as_secs())
+        {
+            stats.deferred += 1;
+            continue;
         }
         // Loaded only now, for a message that is due.
         let payload = match spool.load_payload(&queued) {
@@ -1090,7 +1063,7 @@ mod tests {
         .unwrap();
         let tmp = dir.path().join("example.org/user/tmp");
         std::fs::write(tmp.join("q-2.partial.eml"), b"half").unwrap();
-        let now = unix_now();
+        let now = crate::clock::unix_now();
 
         assert!(
             sink.sweep_debris(now, DEBRIS_MIN_AGE).unwrap().is_empty(),
@@ -1099,10 +1072,11 @@ mod tests {
         let removed = sink.sweep_debris(now + 2 * 3600, DEBRIS_MIN_AGE).unwrap();
         assert_eq!(removed.len(), 1, "{removed:?}");
         assert!(removed[0].ends_with("q-2.partial.eml"));
-        assert!(dir
-            .path()
-            .join("example.org/user/new/q-1.user_example.org.eml")
-            .exists());
+        assert!(
+            dir.path()
+                .join("example.org/user/new/q-1.user_example.org.eml")
+                .exists()
+        );
 
         let empty = MaildirSink::open(dir.path().join("nothing-yet")).unwrap();
         assert!(empty.sweep_debris(now, DEBRIS_MIN_AGE).unwrap().is_empty());

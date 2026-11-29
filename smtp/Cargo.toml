@@ -1,9 +1,17 @@
 [package]
 name = "smtp"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.86"
-base64 = "0.22.1"
-tokio = { version = "1.39.2", features = ["full"] }
+anyhow.workspace = true
+base64.workspace = true
+tokio = { workspace = true, features = ["io-util", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "net", "sync"] }
+
+[lints]
+workspace = true

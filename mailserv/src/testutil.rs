@@ -4,11 +4,10 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio_rustls::TlsAcceptor;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-use crate::session::{SessionConfig, END_OF_DATA_DNS_DEADLINE};
-use crate::{authority, limit};
+use crate::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
+use crate::{authority, delivery, limit, spool};
 
 /// A shutdown receiver that never signals: its sender is already
 /// gone, so `shutdown_signal` stays pending (tests that aren't about
@@ -35,98 +34,20 @@ where
     }
 }
 
-/// How a [`spawn_mock_resolver`] answers one query.
-pub(crate) enum MockAnswer {
-    /// A reply with this rcode and no records (0: an empty NOERROR,
-    /// 3: NXDOMAIN, 2: SERVFAIL).
-    Rcode(u8),
-    /// A NOERROR reply with this one TXT record.
-    Txt(&'static str),
-    /// No reply at all (an upstream that never responds).
-    Silent,
-}
+pub(crate) use dns::testing::MockAnswer;
 
-/// Start a local DNS-over-TLS resolver that answers each query with
-/// `answer(name, qtype)`, so tests never depend on the network.
+/// Start a local DNS-over-TLS resolver ([`dns::testing::MockDot`]) that
+/// answers each query with `answer(name, qtype)`, so tests never depend on
+/// the network.
 ///
-/// Returns a client wired to it (trusting its self-signed certificate)
-/// with the per-query timeout `timeout`.
+/// Returns a client wired to it with the per-query timeout `timeout`.
 pub(crate) async fn spawn_mock_resolver(
     answer: impl Fn(&str, u16) -> MockAnswer + Send + Sync + 'static,
     timeout: Duration,
 ) -> Arc<dns::DnsClient> {
-    use dns::proto::{DnsMessage, DnsResourceRecord, QType};
-    use tokio::io::AsyncReadExt as _;
-    use tokio_rustls::rustls::pki_types::PrivateKeyDer;
-
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-    let cert_der = cert.cert.der().clone();
-    let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-    let server_config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key)
-        .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let answer = Arc::new(answer);
-    tokio::spawn(async move {
-        while let Ok((sock, _)) = listener.accept().await {
-            let (acceptor, answer) = (acceptor.clone(), Arc::clone(&answer));
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(sock).await else {
-                    return;
-                };
-                while let Ok(len) = tls.read_u16().await {
-                    let mut buf = vec![0; usize::from(len)];
-                    if tls.read_exact(&mut buf).await.is_err() {
-                        return;
-                    }
-                    let Ok((_, query)) = DnsMessage::from_bytes(&buf) else {
-                        return;
-                    };
-                    let Some(q) = query.questions.first() else {
-                        return;
-                    };
-                    let mut resp =
-                        DnsMessage::new(query.header.transaction_id, query.questions.clone());
-                    resp.header.qr = 1;
-                    match answer(&String::from(&q.name), q.record_type) {
-                        MockAnswer::Silent => continue,
-                        MockAnswer::Rcode(rcode) => resp.header.rcode = rcode,
-                        MockAnswer::Txt(text) => resp.answers.push(DnsResourceRecord {
-                            name: q.name.clone(),
-                            record_type: 16,
-                            record_class: 1,
-                            ttl: 60,
-                            rdlength: 0,
-                            rdata: QType::TXT(text.to_string()),
-                        }),
-                    }
-                    let bytes = resp.to_vec().unwrap();
-                    if tls.write_u16(bytes.len() as u16).await.is_err()
-                        || tls.write_all(&bytes).await.is_err()
-                    {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-
-    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    roots.add(cert_der).unwrap();
-    let client_config = Arc::new(
-        tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
-    Arc::new(dns::DnsClient::with_config(
-        "127.0.0.1".parse().unwrap(),
-        client_config,
-        timeout,
-        Some(format!("127.0.0.1:{port}")),
-    ))
+    let mock =
+        dns::testing::MockDot::spawn(move |q| answer(&String::from(&q.name), q.record_type)).await;
+    Arc::new(mock.client(timeout))
 }
 
 /// A mock resolver for which every name is NXDOMAIN, as the `.test`
@@ -148,7 +69,7 @@ pub(crate) async fn spawn_mock_dmarc_resolver() -> Arc<dns::DnsClient> {
 pub(crate) async fn spawn_mock_dmarc_resolver_with(dmarc_rcode: u8) -> Arc<dns::DnsClient> {
     spawn_mock_resolver(
         move |name, qtype| match (name.starts_with("_dmarc.") && qtype == 16, dmarc_rcode) {
-            (true, 0) => MockAnswer::Txt("v=DMARC1; p=reject"),
+            (true, 0) => MockAnswer::txt("v=DMARC1; p=reject"),
             (true, rcode) => MockAnswer::Rcode(rcode),
             (false, _) => MockAnswer::Rcode(0),
         },
@@ -188,25 +109,108 @@ pub(crate) fn size_limit_session(dir: &std::path::Path) -> SessionConfig {
     )
     .unwrap();
     SessionConfig {
-        domain: "mail.test".to_string(),
-        max_data: 1024 * 1024,
-        auth: None,
         authority: Arc::new(authority::FileAuthority::open(&path).unwrap()),
+        // A closed local port: these tests must never reach DNS.
         dns: Arc::new(dns::DnsClient::with_timeout(
             "127.0.0.1".parse().unwrap(),
             Duration::from_millis(200),
         )),
+        ..test_session(Arc::new(dns::DnsClient::new("127.0.0.1".parse().unwrap())))
+    }
+}
+
+/// The baseline session configuration for tests: server domain
+/// `mail.test`, every local-part of `mail.test` accepted, a 1 MiB size
+/// limit, DNS through `dns`, default limits, no deadline, and test doubles
+/// sink: an in-memory spool and a sink that holds all mail. Tests override fields with struct-update syntax:
+/// `SessionConfig { eod_dns_deadline: .., ..test_session(dns) }`.
+pub(crate) fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
+    SessionConfig {
+        domain: "mail.test".to_string(),
+        max_data: 1024 * 1024,
+        auth: None,
+        authority: Arc::new(authority::StaticAuthority::new(vec![
+            "mail.test".to_string(),
+        ])),
+        dns,
         dns_limit: Arc::new(limit::DnsLimiter::new(
             limit::DEFAULT_DNS_PER_IP,
             limit::DNS_LIMIT_WAIT,
         )),
         eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
         shutdown: no_shutdown(),
-        spool: None,
-        sink: None,
+        spool: Arc::new(MemorySpool::default()),
+        sink: Arc::new(HoldingSink),
         deadline: None,
         fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
         storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
+        probing: Arc::new(limit::ProbeLimits::default()),
+    }
+}
+
+/// A spool that keeps every written message in memory, for tests that
+/// don't need durability (see [`spool::DiskSpool`] for that).
+#[derive(Debug, Default)]
+pub(crate) struct MemorySpool {
+    messages: std::sync::Mutex<Vec<(spool::SpoolMeta, Vec<u8>)>>,
+}
+
+impl MemorySpool {
+    /// The messages written and not removed, oldest first.
+    pub(crate) fn messages(&self) -> Vec<(spool::SpoolMeta, Vec<u8>)> {
+        crate::locks::lock(&self.messages).clone()
+    }
+}
+
+impl spool::SpoolWriter for MemorySpool {
+    fn name(&self) -> &str {
+        "memory"
+    }
+
+    fn write(
+        &self,
+        mut meta: spool::SpoolMeta,
+        payload: Vec<u8>,
+    ) -> anyhow::Result<spool::StoredMessage> {
+        if meta.queue_id.is_empty() {
+            meta.queue_id = spool::new_queue_id();
+        }
+        let queue_id = meta.queue_id.clone();
+        crate::locks::lock(&self.messages).push((meta, payload.clone()));
+        Ok(spool::StoredMessage { queue_id, payload })
+    }
+
+    fn remove(&self, queue_id: &str) -> anyhow::Result<()> {
+        crate::locks::lock(&self.messages).retain(|(m, _)| m.queue_id != queue_id);
+        Ok(())
+    }
+}
+
+/// A delivery sink that never delivers: every copy fails, so accepted
+/// mail stays in the spool (as if the drain hadn't run yet). Every
+/// mailbox is empty.
+#[derive(Debug, Default)]
+pub(crate) struct HoldingSink;
+
+impl delivery::DeliverySink for HoldingSink {
+    fn name(&self) -> &str {
+        "null"
+    }
+
+    fn deliver(
+        &self,
+        _rcpt: &spool::SpoolRcpt,
+        _queue_id: &str,
+        _message: &[u8],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("held for the drain")
+    }
+
+    fn usage(&self, _mailbox: &str) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+
+    fn sweep_debris(&self, _now: u64, _min_age: Duration) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
 }

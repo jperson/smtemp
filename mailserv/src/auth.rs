@@ -26,12 +26,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHashString, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 
-use crate::limit::{FailureLimiter, AUTH_FAILURES_PER_IP, AUTH_FAILURE_WINDOW};
+use crate::limit::{AUTH_FAILURE_WINDOW, AUTH_FAILURES_PER_IP, FailureLimiter};
 
 /// Hash `password` for the credentials file: argon2id (v19) with the
 /// crate's default parameters (19 MiB of memory, 2 passes, 1 lane: the
@@ -234,14 +234,14 @@ impl Logins {
     /// The file is accessible to other users or can't be read, or
     /// [`Logins::parse`] fails; the message names the file.
     fn load(path: &Path, senders_spec: Option<&str>, strict: bool) -> Result<Self> {
-        if let Some(bits) = crate::fsutil::shared_bits(path) {
-            if bits & 0o007 != 0 {
-                bail!(
-                    "credentials file {} is accessible to other users (mode bits {bits:03o}); \
+        if let Some(bits) = crate::fsutil::shared_bits(path)
+            && bits & 0o007 != 0
+        {
+            bail!(
+                "credentials file {} is accessible to other users (mode bits {bits:03o}); \
                      chmod o-rwx it",
-                    path.display()
-                );
-            }
+                path.display()
+            );
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read credentials file {}", path.display()))?;
@@ -349,7 +349,7 @@ impl AuthConfig {
     fn current(&self) -> Arc<Logins> {
         // A poisoned lock still holds a complete snapshot (the writer only
         // swaps an Arc).
-        Arc::clone(&self.logins.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&crate::locks::read(&self.logins))
     }
 
     /// Re-read the credentials file and re-apply the `--auth-senders`
@@ -393,7 +393,7 @@ impl AuthConfig {
         added.sort_unstable();
         let users = new.credentials.len();
         let orphaned_grants = new.orphaned_grants();
-        *self.logins.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
+        *crate::locks::write(&self.logins) = Arc::new(new);
         Ok(ReloadSummary {
             users,
             removed,

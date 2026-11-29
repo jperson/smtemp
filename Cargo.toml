@@ -14,12 +14,42 @@ members = [
 ]
 exclude = ["fuzz"]
 
+# Inherited by every member (`x.workspace = true`).
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Every dependency used by more than one member, and the members
+# themselves, so versions are chosen in one place. Members add features.
 [workspace.dependencies]
-thiserror = "2.0.12"
+# Workspace crates.
+dkim = { path = "dkim" }
+dmarc = { path = "dmarc" }
+dns = { path = "dns" }
+mailparse = { path = "mailparse" }
+smtp = { path = "smtp" }
+spf = { path = "spf" }
+
+anyhow = "1.0.86"
+base64 = "0.22.1"
+clap = { version = "4.5.15", features = ["derive"] }
+ipnet = "2.10.0"
+jiff = "0.2.5"
 pest = "2.7.15"
 pest_derive = { version = "2.7.15", features = ["grammar-extras"] }
-jiff = "0.2.5"
+rcgen = "0.13"
+rustls-pki-types = "1.8.0"
+serde = { version = "1.0.218", features = ["derive"] }
+serde_json = "1.0.128"
+sha2 = "0.10.8"
+thiserror = "2.0.12"
+tokio = "1.39.2"
+tokio-rustls = "0.26.0"
 
+[workspace.lints.rust]
+missing_docs = "warn"
 
 # argon2id is deliberately slow; unoptimized it is far slower still, which
 # makes debug builds (tests, `cargo run`) take seconds per AUTH attempt.

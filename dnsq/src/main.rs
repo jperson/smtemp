@@ -1,3 +1,6 @@
+//! `dnsq`: a command-line DNS query tool over the `dns` crate's
+//! DNS-over-TLS client, printing the reply as JSON.
+
 use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
@@ -8,6 +11,7 @@ use dns::{query_tcp, query_tls};
 /// DNS record types selectable with `--query-type`; each discriminant is
 /// the IANA TYPE code sent on the wire.
 #[repr(u16)]
+#[allow(clippy::upper_case_acronyms)] // the standard record type names
 #[derive(Debug, Clone, Default, clap::ValueEnum, Serialize)]
 enum QueryType {
     #[default]

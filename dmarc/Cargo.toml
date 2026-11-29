@@ -1,14 +1,17 @@
 [package]
 name = "dmarc"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-thiserror = { workspace = true }
-serde = { version = "1.0.207", features = ["derive"] }
-spf = { path = "../spf" }
-
-anyhow = "1.0.86"
+serde.workspace = true
+spf.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.39.2", features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

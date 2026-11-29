@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use spf::parser::parser::{parse, SpfMacroSubs};
+use spf::parser::{SpfMacroSubs, parse};
 
 fuzz_target!(|text: &str| {
     let subs = SpfMacroSubs {

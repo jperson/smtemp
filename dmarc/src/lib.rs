@@ -11,7 +11,6 @@
 //!
 //! Not implemented: `rua=`/`ruf=` reporting and `pct=` gradual sampling
 //! (treated as 100).
-#![warn(missing_docs)]
 
 pub mod psl;
 
@@ -659,10 +658,12 @@ mod tests {
             "_dmarc.example.org".to_string(),
             vec!["some unrelated TXT record".to_string()],
         );
-        assert!(fetch_policy(&resolver, "example.org")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            fetch_policy(&resolver, "example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
 

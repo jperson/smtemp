@@ -4,7 +4,6 @@
 //! RFC 7208 §4.6.4 lookup budget. The [`SpfResolver`] trait decouples
 //! evaluation from DNS so tests run on fixtures and production runs on
 //! DNS-over-TLS ([`DotResolver`]).
-#![warn(missing_docs)]
 
 use anyhow::Result;
 use async_recursion::async_recursion;
@@ -16,15 +15,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
-use dns::proto::QType;
 use dns::DnsClient;
 pub use dns::Lookup;
+use dns::proto::QType;
 
 /// The public module for the lexer and AST parser.
 pub mod parser;
-use crate::parser::parser::{
-    is_spf_record, parse, DualCidr, Spf, SpfDirective, SpfMacroSubs, SpfMechanism, SpfModifier,
-    SpfQualifier, SpfTerm,
+use crate::parser::{
+    DualCidr, Spf, SpfDirective, SpfMacroSubs, SpfMechanism, SpfModifier, SpfQualifier, SpfTerm,
+    is_spf_record, parse,
 };
 
 /// The result of an SPF evaluation (RFC 7208 Section 2.6).
@@ -477,21 +476,21 @@ where
         }
     }
 
-    if result.is_none() {
-        if let Some(m) = redirect {
-            // RFC 7208 Section 4.6.4: the redirect lookup counts against
-            // the shared budget. Errors (including a spent budget)
-            // propagate; callers map them to results.
-            budget.spend()?;
-            let target =
-                check_host_limited(resolver, peer, sender, m.value.clone(), helo, budget).await;
-            // RFC 7208 §6.1: a redirect to a domain with no SPF record is a
-            // PermError, not "no policy" (which would accept the mail).
-            return match target {
-                Ok(SpfResult::None) => Ok(SpfResult::PermError),
-                other => other,
-            };
-        }
+    if result.is_none()
+        && let Some(m) = redirect
+    {
+        // RFC 7208 Section 4.6.4: the redirect lookup counts against
+        // the shared budget. Errors (including a spent budget)
+        // propagate; callers map them to results.
+        budget.spend()?;
+        let target =
+            check_host_limited(resolver, peer, sender, m.value.clone(), helo, budget).await;
+        // RFC 7208 §6.1: a redirect to a domain with no SPF record is a
+        // PermError, not "no policy" (which would accept the mail).
+        return match target {
+            Ok(SpfResult::None) => Ok(SpfResult::PermError),
+            other => other,
+        };
     }
 
     match result {
@@ -1481,79 +1480,9 @@ mod tests {
 #[cfg(test)]
 mod wire {
     use super::*;
-    use dns::proto::{DnsMessage, DnsResourceRecord, Label};
     use dns::DnsClient;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
-
-    /// A minimal DNS-over-TLS test server: answers every query with a
-    /// single A record for 192.0.2.1 and sums the qtypes of the queries it
-    /// receives. Returns the bound address, the server cert (the client's
-    /// trust store must contain it), and the qtype sum.
-    async fn spawn_mock_dot() -> (
-        std::net::SocketAddr,
-        rustls_pki_types::CertificateDer<'static>,
-        Arc<AtomicU32>,
-    ) {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-        let config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let qtypes = Arc::new(AtomicU32::new(0));
-        let qtypes_task = Arc::clone(&qtypes);
-        tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
-                let Ok(mut tls) = acceptor.accept(sock).await else {
-                    continue;
-                };
-                loop {
-                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                    let Ok(len) = tls.read_u16().await else {
-                        break;
-                    };
-                    if len == 0 {
-                        break;
-                    }
-                    let mut buf = vec![0; usize::from(len)];
-                    if tls.read_exact(&mut buf).await.is_err() {
-                        break;
-                    }
-                    let Ok((_, query)) = DnsMessage::from_bytes(&buf) else {
-                        break;
-                    };
-                    qtypes_task.fetch_add(
-                        u32::from(query.questions.first().map(|q| q.record_type).unwrap_or(0)),
-                        Ordering::SeqCst,
-                    );
-                    let mut resp =
-                        DnsMessage::new(query.header.transaction_id, query.questions.clone());
-                    resp.header.qr = 1;
-                    resp.answers.push(DnsResourceRecord {
-                        name: Label::new(String::new()),
-                        record_type: 1,
-                        record_class: 1,
-                        ttl: 60,
-                        rdlength: 4,
-                        rdata: QType::A("192.0.2.1".parse().unwrap()),
-                    });
-                    let bytes = resp.to_vec().unwrap();
-                    if tls.write_u16(bytes.len() as u16).await.is_err()
-                        || tls.write_all(&bytes).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        });
-        (addr, cert_der, qtypes)
-    }
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A name with no valid wire form is answered as
     /// "no records" without any network traffic (RFC 7208 §4.3: a
@@ -1592,21 +1521,16 @@ mod wire {
     /// A answer actually comes back.
     #[tokio::test]
     async fn a_lookups_query_type_1_over_the_wire() {
-        let (addr, server_cert, qtypes) = spawn_mock_dot().await;
-
-        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        roots.add(server_cert).unwrap();
-        let config = Arc::new(
-            tokio_rustls::rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        let client = DnsClient::with_config(
-            "127.0.0.1".parse().unwrap(),
-            config,
-            Duration::from_secs(5),
-            Some(format!("127.0.0.1:{}", addr.port())),
-        );
+        // Answer every query with one A record, and record the qtype that
+        // went over the wire.
+        let qtypes = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&qtypes);
+        let mock = dns::testing::MockDot::spawn(move |q| {
+            seen.fetch_add(u32::from(q.record_type), Ordering::SeqCst);
+            dns::testing::MockAnswer::a("192.0.2.1".parse().unwrap())
+        })
+        .await;
+        let client = mock.client(Duration::from_secs(5));
         let resolver = DotResolver::shared(Arc::new(client));
 
         let ips = resolver.a("example.test").await;

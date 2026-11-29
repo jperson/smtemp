@@ -17,15 +17,14 @@
 //!   the `b=` signature (RSA + Ed25519; [`verify_with_key`],
 //!   [`verify_dkim`])
 //! - `x=` expiry enforcement
-#![warn(missing_docs)]
 
 use base64::prelude::*;
+use rsa::RsaPublicKey;
 use rsa::pkcs1::DecodeRsaPublicKey as _;
 use rsa::pkcs1v15::{Signature as Pkcs1v15Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::signature::Verifier;
 use rsa::traits::PublicKeyParts as _;
-use rsa::RsaPublicKey;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,7 +32,7 @@ use thiserror::Error;
 
 use dns::DnsClient;
 
-use mailparse::{parse_raw_message, RawHeader, RawMessage};
+use mailparse::{RawHeader, RawMessage, parse_raw_message};
 
 /// Errors from DKIM signature parsing, key handling, and verification.
 #[derive(Debug, Clone, PartialEq, Error)]

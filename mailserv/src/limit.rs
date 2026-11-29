@@ -34,8 +34,8 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -178,9 +178,7 @@ impl ConnectionLimiter {
     /// Lock the map, recovering it if a holder panicked (every update is a
     /// few field changes or one insert/remove, so it is always valid).
     fn lock(&self) -> std::sync::MutexGuard<'_, Tracked> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::locks::lock(&self.entries)
     }
 
     /// Try to admit a connection from `ip`.
@@ -373,9 +371,7 @@ impl DnsLimiter {
     /// Lock the share map, recovering it if a holder panicked (the map is
     /// valid after any partial update).
     fn lock_shares(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, DnsShare>> {
-        self.shares
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::locks::lock(&self.shares)
     }
 
     /// Take one of `ip`'s permits, waiting up to the configured wait.
@@ -531,9 +527,7 @@ impl FailureLimiter {
     /// Lock the map, recovering it if a holder panicked (every update is
     /// a single insert or field change, so it is always valid).
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::locks::lock(&self.entries)
     }
 
     /// Returns whether `ip` has used up its failure budget for the current

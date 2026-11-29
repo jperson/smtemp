@@ -631,12 +631,12 @@ impl FileAuthority {
     fn current(&self) -> Result<Arc<Loaded>, AuthorityUnavailable> {
         let stamp = file_stamp(&self.path);
         {
-            let snapshot = self.state.read().expect("authority lock poisoned");
+            let snapshot = crate::locks::read(&self.state);
             if snapshot.stamp == stamp {
                 return Ok(Arc::clone(&snapshot));
             }
         }
-        let mut snapshot = self.state.write().expect("authority lock poisoned");
+        let mut snapshot = crate::locks::write(&self.state);
         // Re-check: another thread may have reloaded while we waited.
         if snapshot.stamp == stamp {
             return Ok(Arc::clone(&snapshot));

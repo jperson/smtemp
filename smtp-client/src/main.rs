@@ -1,3 +1,6 @@
+//! `smtp-client`: a demo SMTP client that sends one fixed test message to
+//! a server, for trying a local `mailserv` by hand.
+
 use anyhow::Result;
 use clap::Parser;
 use std::str;

@@ -8,7 +8,7 @@
 //! stays LF-native.
 
 use dkim::{body_hash_matches, find_signatures, signed_header_data};
-use mailparse::{parse_raw_message, RawMessage};
+use mailparse::{RawMessage, parse_raw_message};
 
 fn crlf(fixture: &str) -> Vec<u8> {
     fixture.replace('\n', "\r\n").into_bytes()

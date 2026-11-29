@@ -10,11 +10,11 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream as TestTcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::{rustls::RootCertStore, TlsConnector as TestTlsConnector};
+use tokio_rustls::{TlsConnector as TestTlsConnector, rustls::RootCertStore};
 
 /// Spawn handle_connection on an ephemeral port, handling exactly
 /// one connection with the given TLS `acceptor`, `auth`, `spool` and
-/// `sink`. When `authority` is None, the static fallback is built
+/// `sink` (`None`: an in-memory spool, a sink that holds all mail). When `authority` is None, the static fallback is built
 /// from `local_domains` (default `example.org`).
 ///
 /// Returns the address to connect to.
@@ -60,25 +60,14 @@ async fn spawn_server_in(
     };
     let cfg = SessionConfig {
         domain: "mail.example.org".to_string(),
-        max_data: 1024 * 1024,
         auth,
         authority,
+        spool: spool.unwrap_or_else(|| Arc::new(MemorySpool::default())),
+        sink: sink.unwrap_or_else(|| Arc::new(HoldingSink)),
         // The whole DNS path runs against a local DoT mock that says
         // NXDOMAIN, as the real DNS does for the test domains: SPF is
         // None, no DMARC policy.
-        dns: spawn_nxdomain_resolver().await,
-        dns_limit: Arc::new(limit::DnsLimiter::new(
-            limit::DEFAULT_DNS_PER_IP,
-            limit::DNS_LIMIT_WAIT,
-        )),
-        shutdown: no_shutdown(),
-        eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-        spool,
-        sink,
-        deadline: None,
-        fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
-        storage: Arc::new(crate::quota::StorageLimits::unlimited()),
-        probing: Arc::new(crate::limit::ProbeLimits::default()),
+        ..test_session(spawn_nxdomain_resolver().await)
     };
     spawn_server_with(mode, acceptor, cfg).await
 }
@@ -607,7 +596,7 @@ async fn deadline_during_spool_write_still_replies() {
     let dir = tempfile::tempdir().unwrap();
     let disk = spool::DiskSpool::open(dir.path(), None).unwrap();
     let mut cfg = SessionConfig {
-        spool: Some(Arc::new(SlowSpool(disk, Duration::from_millis(800)))),
+        spool: Arc::new(SlowSpool(disk, Duration::from_millis(800))),
         ..tests::size_limit_session(dir.path())
     };
     cfg.dns = spawn_nxdomain_resolver().await;

@@ -1,7 +1,7 @@
 # PLAN.md — Remaining work
 
-**As of 2026-11-25:** 347 tests pass (1 ignored) with no network beyond
-loopback; clippy, fmt, rustdoc and `cargo audit` are clean on Rust 1.100.0.
+**As of 2026-11-26:** the test suite passes (1 test ignored) with no network
+beyond loopback; clippy, fmt, rustdoc and `cargo audit` are clean on Rust 1.100.0.
 
 This file lists only what is **left to do**. How things work is in
 [DESIGN.md](DESIGN.md) (its §13 describes every current gap), and go-live
@@ -125,8 +125,8 @@ One line per open item; DESIGN.md §13 has the impact of each.
 
 ## 4. Code quality
 
-From the design and code assessment in
-[docs/reviews/FINDINGS.md](docs/reviews/FINDINGS.md). Done:
+From the design and code assessment in FINDINGS.md (removed; see
+[docs/reviews/](docs/reviews/README.md)). Done:
 
 - `mailserv/src/main.rs` split into `config`, `server`, `session` (with
   `session/message.rs` for end of data), `address`, `headers`, `tls` and
@@ -147,7 +147,8 @@ From the design and code assessment in
   names (`pass`, `softfail`, `reject`, ...; older spool files still load).
 - Fuzz targets (`fuzz/`, §2.4.6).
 
-Nothing is open in this section.
+Open: the cleanup and refactoring backlog in
+[docs/reviews/REFACTOR.md](docs/reviews/REFACTOR.md).
 
 ---
 

@@ -18,12 +18,7 @@ use crate::address::{
     clean_path, path_domain, size_param, unsafe_local_part, valid_helo, valid_reverse_path,
 };
 use crate::authority::{self, Resolution};
-use crate::headers::{
-    display_name_claims_counted, from_authors, from_header_domain, header_has_bare_cr,
-    single_from_value, strip_forged_verdicts, too_many_header_fields, FromHeader,
-    MAX_HEADER_FIELDS,
-};
-use crate::quota::{StorageLimits, INSUFFICIENT_STORAGE, MAILBOX_FULL};
+use crate::quota::{INSUFFICIENT_STORAGE, MAILBOX_FULL, StorageLimits};
 use crate::verdict::{DkimSummary, DmarcSummary};
 use crate::{auth, delivery, limit, spool};
 use smtp::SmtpSession;
@@ -126,6 +121,11 @@ pub(crate) const EOD_DNS_TIMEOUT: &[u8] =
 /// permanent rejection (skipping the checks would fail DMARC and reject
 /// legitimate mail).
 pub(crate) const END_OF_DATA_DNS_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A recipient's mailbox usage couldn't be measured for its quota check
+/// (fail closed: the sender retries).
+pub(crate) const MAILBOX_CHECK_FAILED: &[u8] =
+    b"451 4.3.0 Mailbox check failed, try again later\r\n";
 
 /// RFC 5321 Section 4.5.3.1.8: at least 100 recipients.
 pub(crate) const MAX_RCPT: usize = 100;
@@ -295,10 +295,6 @@ impl Transaction {
 /// log record.
 #[derive(Serialize)]
 pub(crate) struct UserSession<'session> {
-    /// Server-wide message size limit (`max-data-bytes`).
-    #[serde(skip_serializing)]
-    pub max_data: usize,
-
     /// The mail transaction in progress, from an accepted MAIL FROM to end
     /// of data or RSET; `None` between transactions. Everything that
     /// belongs to one message lives in it, so nothing outlives the message.
@@ -311,14 +307,6 @@ pub(crate) struct UserSession<'session> {
     pub session_id: Uuid,
     /// This server's domain.
     domain: &'session str,
-    /// Shared DNS client (pipelined DoT connections + TTL cache) for SPF,
-    /// DKIM key, and DMARC lookups.
-    #[serde(skip_serializing)]
-    dns: Arc<dns::DnsClient>,
-    /// Per-source-IP limit on concurrent DNS-backed checks, shared by
-    /// every session.
-    #[serde(skip_serializing)]
-    dns_limit: Arc<limit::DnsLimiter>,
     /// The connected client.
     peer: SocketAddr,
 
@@ -338,10 +326,6 @@ pub(crate) struct UserSession<'session> {
     pub(crate) tls_active: bool,
     /// Whether a TLS acceptor was configured (advertised via EHLO).
     starttls_available: bool,
-    /// AUTH configuration (credentials and sender grants); `None` when
-    /// AUTH is not configured.
-    #[serde(skip_serializing)]
-    auth: Option<Arc<auth::AuthConfig>>,
     /// The authenticated identity for this connection, if any.
     authenticated: Option<String>,
     /// The listener this connection arrived on (set by the driver;
@@ -354,10 +338,6 @@ pub(crate) struct UserSession<'session> {
     auth_login_user: Option<String>,
     /// The mechanism of the in-progress AUTH continuation.
     auth_pending: Option<&'static str>,
-    /// The recipient authority: owns the hosted-domain list, per-domain
-    /// policy, and the address-to-mailbox mapping.
-    #[serde(skip_serializing)]
-    authority: Arc<dyn authority::RecipientResolver>,
     /// Cache of *accepted* resolutions for the transaction in progress,
     /// keyed by lowercased address. Refusals are never cached — every
     /// refusal must reach the authority (the "exactly once" invariant).
@@ -368,36 +348,16 @@ pub(crate) struct UserSession<'session> {
     /// which also picks up a mailbox revoked in the meantime.
     #[serde(skip_serializing)]
     rcpt_cache: HashMap<String, authority::Recipient>,
-    /// Spool backend for accepted messages; None drops them (tests).
-    #[serde(skip_serializing)]
-    spool: Option<Arc<dyn spool::SpoolWriter>>,
-    /// Local delivery sink; None leaves messages queued (tests).
-    #[serde(skip_serializing)]
-    sink: Option<Arc<dyn delivery::DeliverySink>>,
     /// DMARC verdict of the last completed message, for the session log.
     dmarc: Option<DmarcSummary>,
-    /// Overall limit on end-of-data DNS work (DKIM + DMARC).
-    #[serde(skip_serializing)]
-    eod_dns_deadline: Duration,
-    /// Graceful-shutdown signal (see `SmtpSession::shutdown_signal`).
-    #[serde(skip_serializing)]
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    /// When the connection must end (see `SmtpSession::deadline`).
-    #[serde(skip_serializing)]
-    deadline: Option<Instant>,
-    /// Server-wide bound on fast-path deliveries in flight.
-    #[serde(skip_serializing)]
-    fast_path: Arc<tokio::sync::Semaphore>,
-    /// The mailbox quota and free-disk floor.
-    #[serde(skip_serializing)]
-    storage: Arc<StorageLimits>,
-    /// The refused-recipient limits.
-    #[serde(skip_serializing)]
-    probing: Arc<limit::ProbeLimits>,
     /// Recipients refused on this connection (unknown addresses and relay
     /// attempts). Per connection, not per transaction: RSET doesn't reset
     /// it.
     refused_rcpts: u32,
+    /// The shared configuration this session was created from: limits,
+    /// the DNS client, AUTH, the authority, the spool and the sink.
+    #[serde(skip_serializing)]
+    cfg: &'session SessionConfig,
 }
 
 impl<'session> UserSession<'session> {
@@ -410,12 +370,9 @@ impl<'session> UserSession<'session> {
         cfg: &'session SessionConfig,
     ) -> Self {
         UserSession {
-            max_data: cfg.max_data,
             session_id: Uuid::new_v4(),
 
             domain: &cfg.domain,
-            dns: cfg.dns.clone(),
-            dns_limit: cfg.dns_limit.clone(),
             peer,
 
             helo: None,
@@ -424,25 +381,16 @@ impl<'session> UserSession<'session> {
             message_count: 0,
             tls_active: false,
             starttls_available,
-            auth: cfg.auth.clone(),
             authenticated: None,
             mode: ListenerMode::Mx,
             auth_failures: 0,
             auth_login_user: None,
             auth_pending: None,
-            authority: cfg.authority.clone(),
             rcpt_cache: HashMap::new(),
-            spool: cfg.spool.clone(),
-            sink: cfg.sink.clone(),
             dmarc: None,
-            eod_dns_deadline: cfg.eod_dns_deadline,
-            shutdown: cfg.shutdown.clone(),
-            deadline: cfg.deadline,
-            fast_path: Arc::clone(&cfg.fast_path),
-            storage: Arc::clone(&cfg.storage),
-            probing: Arc::clone(&cfg.probing),
             refused_rcpts: 0,
             txn: None,
+            cfg,
         }
     }
 
@@ -470,7 +418,7 @@ impl<'session> UserSession<'session> {
             stage,
             size,
             limit,
-            server_limit = self.max_data,
+            server_limit = self.cfg.max_data,
             mail_from = ?self.txn.as_ref().map(|t| &t.mail_from),
             recipients = self.txn.as_ref().map_or(0, |t| t.rcpt_to.len()),
             rcpt_domains = ?self.txn.as_ref().map(Transaction::rcpt_domains),
@@ -483,18 +431,18 @@ impl<'session> UserSession<'session> {
     /// IP's probing budgets.
     fn count_refusal(&mut self) {
         self.refused_rcpts = self.refused_rcpts.saturating_add(1);
-        self.probing.record_refusal(self.peer.ip());
+        self.cfg.probing.record_refusal(self.peer.ip());
     }
 
     /// Whether a watched filesystem is below the free-disk floor (logged
     /// at `warn` when it is).
     fn storage_is_low(&self) -> bool {
-        match self.storage.low_disk() {
+        match self.cfg.storage.low_disk() {
             Some((dir, free)) => {
                 warn!(
                     dir = %dir.display(),
                     free_bytes = free,
-                    min_free_disk_bytes = self.storage.min_free_disk,
+                    min_free_disk_bytes = self.cfg.storage.min_free_disk,
                     "storage low; deferring new mail"
                 );
                 true
@@ -525,7 +473,7 @@ impl<'session> UserSession<'session> {
     /// defaults: AUDIT_20261126 R8.)
     ///
     /// Returns `None` when the recipient may be accepted (or there is no
-    /// quota or sink), `452 4.2.2` when the mailbox is full, and `451` when
+    /// quota), `452 4.2.2` when the mailbox is full, and `451` when
     /// its usage can't be measured (fail closed: the sender retries).
     async fn check_mailbox_quota(
         &self,
@@ -533,11 +481,8 @@ impl<'session> UserSession<'session> {
         mailbox: &str,
         authority_quota: Option<u64>,
     ) -> Option<smtp::Control> {
-        let (Some(quota), Some(sink)) =
-            (self.storage.quota_for(authority_quota), self.sink.clone())
-        else {
-            return None;
-        };
+        let quota = self.cfg.storage.quota_for(authority_quota)?;
+        let sink = Arc::clone(&self.cfg.sink);
         let declared = self.txn.as_ref().and_then(|t| t.declared_size);
         let incoming = declared.unwrap_or(0);
         let pending_copies = self.txn.as_ref().map_or(0, |t| {
@@ -570,15 +515,11 @@ impl<'session> UserSession<'session> {
             }
             Ok(Err(e)) => {
                 warn!(rcpt = %address, mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                Some(smtp::Control::tempfail(
-                    b"451 4.3.0 Mailbox check failed, try again later\r\n",
-                ))
+                Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED))
             }
             Err(e) => {
                 warn!(rcpt = %address, error = %e, "mailbox usage task panicked; refusing temporarily");
-                Some(smtp::Control::tempfail(
-                    b"451 4.3.0 Mailbox check failed, try again later\r\n",
-                ))
+                Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED))
             }
         }
     }
@@ -611,7 +552,7 @@ impl<'session> UserSession<'session> {
         if declared.is_some_and(|declared| received <= declared) {
             return None;
         }
-        let sink = self.sink.clone()?;
+        let sink = Arc::clone(&self.cfg.sink);
         for (mailbox, quota) in quotas {
             let copies = rcpt_to
                 .iter()
@@ -637,15 +578,11 @@ impl<'session> UserSession<'session> {
                 }
                 Ok(Err(e)) => {
                     warn!(mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                    return Some(smtp::Control::tempfail(
-                        b"451 4.3.0 Mailbox check failed, try again later\r\n",
-                    ));
+                    return Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED));
                 }
                 Err(e) => {
                     warn!(error = %e, "mailbox usage task panicked; refusing temporarily");
-                    return Some(smtp::Control::tempfail(
-                        b"451 4.3.0 Mailbox check failed, try again later\r\n",
-                    ));
+                    return Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED));
                 }
             }
         }
@@ -727,13 +664,13 @@ impl smtp::SmtpSession for UserSession<'_> {
             // The evaluation holds one of this source IP's DNS permits
             // (DESIGN §9). If none frees up in time, the HELO identity
             // is TempError, which never rejects HELO: MAIL FROM decides.
-            match self.dns_limit.acquire(self.peer.ip()).await {
+            match self.cfg.dns_limit.acquire(self.peer.ip()).await {
                 Err(limit::DnsBusy) => {
                     log_dns_busy("helo");
                     Some(SpfResult::TempError)
                 }
                 Ok(_permit) => match spf::check_host(
-                    &spf::DotResolver::shared(self.dns.clone()),
+                    &spf::DotResolver::shared(self.cfg.dns.clone()),
                     self.peer.ip(),
                     &format!("postmaster@{h}"),
                     h.to_string(),
@@ -777,7 +714,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         // continuations with a dash, final line with a space).
         let mut reply = format!("250-{} Hello [{}]\r\n", self.domain, self.peer.ip());
         // RFC 1870: the size we actually enforce at DATA time.
-        reply.push_str(&format!("250-SIZE {}\r\n", self.max_data));
+        reply.push_str(&format!("250-SIZE {}\r\n", self.cfg.max_data));
         // RFC 3207 Section 2: advertise STARTTLS while TLS is not yet
         // active; it MUST NOT be advertised on an established TLS
         // connection.
@@ -787,7 +724,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         // AUTH only on submission listeners, and (RFC 8310 Section 2) only
         // on an encrypted session — credentials must not traverse
         // plaintext. The MX never offers it.
-        if self.mode.is_submission() && self.tls_active && self.auth.is_some() {
+        if self.mode.is_submission() && self.tls_active && self.cfg.auth.is_some() {
             reply.push_str("250-AUTH PLAIN LOGIN\r\n");
         }
         reply.push_str("250 HELP\r\n");
@@ -800,7 +737,9 @@ impl smtp::SmtpSession for UserSession<'_> {
             return smtp::Control::reject(b"503 5.5.1 TLS already active\r\n");
         }
         if !self.starttls_available {
-            return smtp::Control::reject(b"454 4.7.0 TLS not available due to local problem\r\n");
+            return smtp::Control::tempfail(
+                b"454 4.7.0 TLS not available due to local problem\r\n",
+            );
         }
         smtp::Control::upgrade(b"220 2.0.0 Ready to start TLS\r\n")
     }
@@ -835,7 +774,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         if self.authenticated.is_some() {
             return smtp::Control::reject(b"503 5.5.1 Already authenticated\r\n");
         }
-        let Some(users) = self.auth.clone() else {
+        let Some(users) = self.cfg.auth.clone() else {
             return smtp::Control::reject(b"502 5.5.1 Authentication not supported\r\n");
         };
         // A new exchange starts clean, however the last one ended (a `*`
@@ -882,7 +821,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         let Some(data) = smtp::decode_b64(line) else {
             return smtp::Control::reject(b"501 5.5.2 Invalid base64 data\r\n");
         };
-        let Some(users) = self.auth.clone() else {
+        let Some(users) = self.cfg.auth.clone() else {
             return smtp::Control::reject(b"502 5.5.1 Authentication not supported\r\n");
         };
         match self.auth_pending.take() {
@@ -926,11 +865,11 @@ impl smtp::SmtpSession for UserSession<'_> {
         // RFC 1870: a declared size over the advertised limit is refused
         // up front, before any data is transferred.
         let declared_size = size_param(params);
-        if let Some(size) = declared_size.filter(|&size| size > self.max_data as u64) {
+        if let Some(size) = declared_size.filter(|&size| size > self.cfg.max_data as u64) {
             self.log_size_refusal(
                 "mail_from",
                 Some(size),
-                self.max_data,
+                self.cfg.max_data,
                 "declared SIZE over the server limit",
             );
             return smtp::Control::reject(MESSAGE_TOO_BIG);
@@ -970,7 +909,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         // the null sender is refused (an MUA never sends a bounce). Being
         // authenticated never means "may use any sender".
         if let Some(user) = self.authenticated.as_deref() {
-            let permitted = match (auth::split_address(&addr), self.auth.as_deref()) {
+            let permitted = match (auth::split_address(&addr), self.cfg.auth.as_deref()) {
                 (Some((local, domain)), Some(auth)) => auth.permits(user, local, domain),
                 _ => false,
             };
@@ -987,7 +926,12 @@ impl smtp::SmtpSession for UserSession<'_> {
                 mail_from = %addr,
                 "authenticated mail from (spf skipped)"
             );
-            self.txn = Some(Transaction::new(addr, declared_size, None, self.max_data));
+            self.txn = Some(Transaction::new(
+                addr,
+                declared_size,
+                None,
+                self.cfg.max_data,
+            ));
             return smtp::Control::accept(UserSession::OK);
         }
 
@@ -996,12 +940,12 @@ impl smtp::SmtpSession for UserSession<'_> {
                 // One of this source IP's DNS permits (DESIGN §9). If
                 // none frees up in time, refuse temporarily: the sender
                 // retries; nothing is recorded.
-                let Ok(_permit) = self.dns_limit.acquire(self.peer.ip()).await else {
+                let Ok(_permit) = self.cfg.dns_limit.acquire(self.peer.ip()).await else {
                     log_dns_busy("mail_from");
                     return smtp::Control::tempfail(DNS_BUSY);
                 };
                 match spf::check_host(
-                    &spf::DotResolver::shared(self.dns.clone()),
+                    &spf::DotResolver::shared(self.cfg.dns.clone()),
                     self.peer.ip(),
                     &sender,
                     domain.clone(),
@@ -1034,7 +978,7 @@ impl smtp::SmtpSession for UserSession<'_> {
                 addr,
                 declared_size,
                 Some(result),
-                self.max_data,
+                self.cfg.max_data,
             ));
         }
         control
@@ -1051,7 +995,11 @@ impl smtp::SmtpSession for UserSession<'_> {
         // from an IP that has, ends here, before the authority is asked, so
         // a prober learns nothing more. Every RCPT gets the same 421,
         // valid recipients included.
-        if let Some(scope) = self.probing.exhausted(self.peer.ip(), self.refused_rcpts) {
+        if let Some(scope) = self
+            .cfg
+            .probing
+            .exhausted(self.peer.ip(), self.refused_rcpts)
+        {
             warn!(
                 peer = %self.peer,
                 scope,
@@ -1095,7 +1043,7 @@ impl smtp::SmtpSession for UserSession<'_> {
         let answer = if let Some(hit) = self.rcpt_cache.get(&cache_key) {
             AuthorityAnswer::Accept(hit.clone())
         } else {
-            let authority = self.authority.clone();
+            let authority = self.cfg.authority.clone();
             let lookup = addr.clone();
             let attempt = tokio::time::timeout(
                 AUTHORITY_TIMEOUT,
@@ -1126,7 +1074,7 @@ impl smtp::SmtpSession for UserSession<'_> {
                 // `max-message-bytes`, which can only lower the server's.
                 let limit = recipient
                     .max_message_bytes
-                    .map_or(self.max_data, |l| l.min(self.max_data));
+                    .map_or(self.cfg.max_data, |l| l.min(self.cfg.max_data));
                 // RFC 1870 §6.1: a declared SIZE over this recipient's
                 // limit is refused here, before any data is sent; the
                 // sender's MTA bounces (we never self-bounce).
@@ -1166,10 +1114,7 @@ impl smtp::SmtpSession for UserSession<'_> {
                 {
                     return reply;
                 }
-                let quota = self
-                    .sink
-                    .as_ref()
-                    .and(self.storage.quota_for(recipient.quota_bytes));
+                let quota = self.cfg.storage.quota_for(recipient.quota_bytes);
                 let Some(txn) = self.txn.as_mut() else {
                     return smtp::Control::reject(b"503 5.5.1 Error: need MAIL command\r\n");
                 };
@@ -1280,7 +1225,7 @@ impl smtp::SmtpSession for UserSession<'_> {
     }
 
     async fn shutdown_signal(&self) {
-        let mut shutdown = self.shutdown.clone();
+        let mut shutdown = self.cfg.shutdown.clone();
         // A sender dropped without ever signalling means no shutdown is
         // coming: never resolve.
         if shutdown.wait_for(|&down| down).await.is_err() {
@@ -1289,7 +1234,7 @@ impl smtp::SmtpSession for UserSession<'_> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.cfg.deadline
     }
 
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -1328,10 +1273,10 @@ pub(crate) struct SessionConfig {
     /// Becomes true when a graceful shutdown starts (sessions then end
     /// with 421 between transactions).
     pub(crate) shutdown: tokio::sync::watch::Receiver<bool>,
-    /// Spool backend for accepted messages; None drops them (tests).
-    pub(crate) spool: Option<Arc<dyn spool::SpoolWriter>>,
-    /// Local delivery sink; None leaves messages queued (tests).
-    pub(crate) sink: Option<Arc<dyn delivery::DeliverySink>>,
+    /// Spool backend: every accepted message is written here before the 250.
+    pub(crate) spool: Arc<dyn spool::SpoolWriter>,
+    /// Delivery sink for the fast path and quota usage.
+    pub(crate) sink: Arc<dyn delivery::DeliverySink>,
     /// When the connection must end (`max-conn-duration-ms` after it was
     /// accepted); None for no limit. Enforced cooperatively, between
     /// reads (see [`smtp::SmtpSession::deadline`]).

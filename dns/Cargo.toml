@@ -1,18 +1,28 @@
 [package]
 name = "dns"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.86"
+anyhow.workspace = true
 deku = "0.17.0"
-serde = { version = "1.0.207", features = ["derive"] }
-tokio = { version = "1.39.2", features = ["full"] }
-tokio-rustls = "0.26.0"
-webpki-roots = "0.26.3"
-rustls-pki-types = "1.8.0"
+ipnet.workspace = true
 rand = "0.8.5"
-ipnet = "2.10.0"
+rcgen = { workspace = true, optional = true }
+rustls-pki-types.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls.workspace = true
+webpki-roots = "0.26.3"
 
 [dev-dependencies]
-rcgen = "0.13"
+rcgen.workspace = true
+
+[features]
+# `dns::testing`: a local mock DNS-over-TLS resolver for other crates' tests.
+test-util = ["dep:rcgen"]
+
+[lints]
+workspace = true

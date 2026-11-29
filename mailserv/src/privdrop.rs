@@ -18,7 +18,7 @@
 //! glibc and musl apply these calls to every thread of the process, so the
 //! async runtime's existing worker threads are switched too.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::CString;
 
 /// The identity to run as after binding.
@@ -174,7 +174,7 @@ fn with_buffer<T>(
             libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 2, 0),
             rc => {
                 return Err(std::io::Error::from_raw_os_error(rc))
-                    .context("user database lookup failed")
+                    .context("user database lookup failed");
             }
         }
     }

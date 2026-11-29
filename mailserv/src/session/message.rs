@@ -2,11 +2,29 @@
 //! accepted (bare CR, the From: header and its grants, DKIM, DMARC), then
 //! the spool write, the 250, and the fast-path delivery that follows it.
 
+use std::str;
 use std::sync::Arc;
-use tokio::time::timeout_at;
+use tokio::time::{Instant, timeout_at};
 use tracing::{error, info, warn};
 
-use super::*;
+use smtp::SmtpSession;
+use spf::SpfResult;
+
+use super::{
+    BARE_CR_IN_HEADER, DMARC_TEMPFAIL, DNS_BUSY, EOD_DNS_TIMEOUT, FROM_NOT_OWNED, NO_RECIPIENTS,
+    TOO_MANY_HEADER_FIELDS, Transaction, UserSession, log_dns_busy,
+};
+use crate::address::path_domain;
+use crate::headers::{
+    FromHeader, MAX_HEADER_FIELDS, display_name_claims_counted, from_authors, from_header_domain,
+    header_has_bare_cr, single_from_value, strip_forged_verdicts, too_many_header_fields,
+};
+use crate::quota::INSUFFICIENT_STORAGE;
+use crate::verdict::{DkimSummary, DmarcSummary};
+use crate::{delivery, spool};
+
+/// The spool write failed: refuse temporarily, so the sender retries.
+const QUEUEING_FAILED: &[u8] = b"451 4.3.0 Error: queueing failed, try again later\r\n";
 
 impl UserSession<'_> {
     /// Finish the transaction in progress: run the end-of-data checks,
@@ -68,14 +86,14 @@ impl UserSession<'_> {
         // source IP's DNS permits (DESIGN §9). If none frees up in
         // time, the message is refused *temporarily*: skipping the checks
         // instead would fail DMARC and permanently reject legitimate mail.
-        let Ok(dns_permit) = self.dns_limit.acquire(self.peer.ip()).await else {
+        let Ok(dns_permit) = self.cfg.dns_limit.acquire(self.peer.ip()).await else {
             log_dns_busy("end_of_data");
             return smtp::Control::tempfail(DNS_BUSY);
         };
         // One deadline covers all of this message's DNS work: the DKIM key
         // lookups here and the DMARC policy fetch below.
-        let dns_deadline = Instant::now() + self.eod_dns_deadline;
-        let keys = match timeout_at(dns_deadline, dkim::fetch_keys(&raw, &self.dns)).await {
+        let dns_deadline = Instant::now() + self.cfg.eod_dns_deadline;
+        let keys = match timeout_at(dns_deadline, dkim::fetch_keys(&raw, &self.cfg.dns)).await {
             Ok(keys) => keys,
             Err(_) => return self.eod_dns_timed_out("dkim"),
         };
@@ -84,7 +102,7 @@ impl UserSession<'_> {
         // signature), so it runs on the blocking pool, not on an async
         // worker. The message goes there and comes back, uncopied.
         let verified = tokio::task::spawn_blocking(move || {
-            let now = jiff::Timestamp::now().as_second().max(0) as u64;
+            let now = crate::clock::unix_now();
             let summaries = dkim::verify_with_keys(&raw, &keys, now)
                 .iter()
                 .map(DkimSummary::from)
@@ -168,7 +186,7 @@ impl UserSession<'_> {
         // which is only safe because every From author must be an address
         // the login owns (`--auth-senders`).
         if let Some(user) = self.authenticated.as_deref() {
-            let permitted = match (&authors, self.auth.as_deref()) {
+            let permitted = match (&authors, self.cfg.auth.as_deref()) {
                 (Some(authors), Some(auth)) => authors
                     .iter()
                     .all(|(local, domain)| auth.permits(user, local, domain)),
@@ -187,7 +205,7 @@ impl UserSession<'_> {
             // verdict, so they are held to the same grants (AUDIT_20261126C
             // G1). `Reply-To:` stays free. An unreadable one fails closed.
             let senders = crate::headers::sender_identities(&raw);
-            let permitted = match (&senders, self.auth.as_deref()) {
+            let permitted = match (&senders, self.cfg.auth.as_deref()) {
                 (Some(senders), Some(auth)) => senders
                     .iter()
                     .all(|(local, domain)| auth.permits(user, local, domain)),
@@ -205,7 +223,7 @@ impl UserSession<'_> {
         let mut dmarc_summary: Option<DmarcSummary> = None;
 
         if let Some(from_domain) = from_domain {
-            let resolver = spf::DotResolver::shared(self.dns.clone());
+            let resolver = spf::DotResolver::shared(self.cfg.dns.clone());
             let found = match timeout_at(dns_deadline, dmarc::fetch_policy(&resolver, &from_domain))
                 .await
             {
@@ -323,83 +341,77 @@ impl UserSession<'_> {
             return smtp::Control::tempfail(INSUFFICIENT_STORAGE);
         }
 
-        if let Some(spool) = self.spool.clone() {
-            let meta = spool::SpoolMeta {
-                // Assigned now, because the Received: header names it.
-                queue_id: spool::new_queue_id(),
-                session_id: self.session_id.to_string(),
-                server_domain: self.domain.to_string(),
-                received_at: jiff::Timestamp::now().to_string(),
-                peer: self.peer.to_string(),
-                helo: self.helo.clone(),
-                mail_from: Some(mail_from),
-                rcpt_to: rcpt_to.clone(),
-                spf_result,
-                spf_helo: self.spf_helo,
-                dkim: dkim_summaries,
-                dmarc: dmarc_summary,
-                authenticated: self.authenticated.clone(),
-                tls_active: self.tls_active,
-                message_size: raw.len(),
-                encryption: None, // set by the backend's encryptor, if any
-                display_name_claims,
-                display_name_claims_truncated,
-            };
-            // The trace headers go in now, once, before the write: the
-            // stored payload is the final message for every recipient, so
-            // it can be sealed and is delivered verbatim (fast path and
-            // drain alike).
-            // Our verdict headers go on top; a sender's forged copies of
-            // them (claiming this server's authserv-id) are removed first.
-            let message =
-                delivery::with_trace_headers(&meta, &strip_forged_verdicts(&raw, self.domain));
-            // Only the final message is needed from here on: holding the
-            // received copy too would double this session's memory while
-            // the spool writes.
-            drop(raw);
-            let queue_id = meta.queue_id.clone();
-            let write_spool = spool.clone();
-            let write = tokio::task::spawn_blocking(move || write_spool.write(meta, message));
-            // What the spool stored (sealed, with an encryptor): the bytes
-            // every recipient gets, shared by the delivery tasks below.
-            let stored: Arc<Vec<u8>> = match write.await {
-                Ok(Ok(stored)) => {
-                    info!(queue_id = %queue_id, recipients = rcpt_to.len(), "message spooled");
-                    Arc::new(stored.payload)
-                }
-                Ok(Err(e)) => {
-                    error!(error = %e, "spool write failed; refusing with a temporary error");
-                    return smtp::Control::tempfail(
-                        b"451 4.3.0 Error: queueing failed, try again later\r\n",
-                    );
-                }
-                Err(e) => {
-                    error!(error = %e, "spool task panicked; refusing with a temporary error");
-                    return smtp::Control::tempfail(
-                        b"451 4.3.0 Error: queueing failed, try again later\r\n",
-                    );
-                }
-            };
+        let spool = Arc::clone(&self.cfg.spool);
+        let meta = spool::SpoolMeta {
+            // Assigned now, because the Received: header names it.
+            queue_id: spool::new_queue_id(),
+            session_id: self.session_id.to_string(),
+            server_domain: self.domain.to_string(),
+            received_at: jiff::Timestamp::now().to_string(),
+            peer: self.peer.to_string(),
+            helo: self.helo.clone(),
+            mail_from: Some(mail_from),
+            rcpt_to: rcpt_to.clone(),
+            spf_result,
+            spf_helo: self.spf_helo,
+            dkim: dkim_summaries,
+            dmarc: dmarc_summary,
+            authenticated: self.authenticated.clone(),
+            tls_active: self.tls_active,
+            message_size: raw.len(),
+            encryption: None, // set by the backend's encryptor, if any
+            display_name_claims,
+            display_name_claims_truncated,
+        };
+        // The trace headers go in now, once, before the write: the
+        // stored payload is the final message for every recipient, so
+        // it can be sealed and is delivered verbatim (fast path and
+        // drain alike).
+        // Our verdict headers go on top; a sender's forged copies of
+        // them (claiming this server's authserv-id) are removed first.
+        let message =
+            delivery::with_trace_headers(&meta, &strip_forged_verdicts(&raw, self.domain));
+        // Only the final message is needed from here on: holding the
+        // received copy too would double this session's memory while
+        // the spool writes.
+        drop(raw);
+        let queue_id = meta.queue_id.clone();
+        let write_spool = spool.clone();
+        let write = tokio::task::spawn_blocking(move || write_spool.write(meta, message));
+        // What the spool stored (sealed, with an encryptor): the bytes
+        // every recipient gets, shared by the delivery tasks below.
+        let stored: Arc<Vec<u8>> = match write.await {
+            Ok(Ok(stored)) => {
+                info!(queue_id = %queue_id, recipients = rcpt_to.len(), "message spooled");
+                Arc::new(stored.payload)
+            }
+            Ok(Err(e)) => {
+                error!(error = %e, "spool write failed; refusing with a temporary error");
+                return smtp::Control::tempfail(QUEUEING_FAILED);
+            }
+            Err(e) => {
+                error!(error = %e, "spool task panicked; refusing with a temporary error");
+                return smtp::Control::tempfail(QUEUEING_FAILED);
+            }
+        };
 
-            // Delivery fast path, for low latency: deliver each recipient's
-            // copy now, in the background, so the 250 goes out without
-            // waiting for it. Nothing depends on it: the message is
-            // durably queued, the drain retries what fails, and delivery
-            // is idempotent per (envelope address, queue_id), so a race
-            // with the drain never duplicates mail. With every fast-path
-            // slot busy, the drain delivers instead.
-            if let Some(sink) = self.sink.clone() {
-                match Arc::clone(&self.fast_path).try_acquire_owned() {
-                    Ok(slot) => {
-                        tokio::spawn(async move {
-                            fast_path_deliver(sink, spool, rcpt_to, queue_id, stored).await;
-                            drop(slot);
-                        });
-                    }
-                    Err(_) => {
-                        info!(queue_id = %queue_id, "fast path busy; left for the drain");
-                    }
-                }
+        // Delivery fast path, for low latency: deliver each recipient's
+        // copy now, in the background, so the 250 goes out without
+        // waiting for it. Nothing depends on it: the message is
+        // durably queued, the drain retries what fails, and delivery
+        // is idempotent per (envelope address, queue_id), so a race
+        // with the drain never duplicates mail. With every fast-path
+        // slot busy, the drain delivers instead.
+        let sink = Arc::clone(&self.cfg.sink);
+        match Arc::clone(&self.cfg.fast_path).try_acquire_owned() {
+            Ok(slot) => {
+                tokio::spawn(async move {
+                    fast_path_deliver(sink, spool, rcpt_to, queue_id, stored).await;
+                    drop(slot);
+                });
+            }
+            Err(_) => {
+                info!(queue_id = %queue_id, "fast path busy; left for the drain");
             }
         }
 
@@ -407,14 +419,14 @@ impl UserSession<'_> {
     }
 
     /// End the transaction with a temporary failure because the
-    /// end-of-data DNS work ran past [`UserSession::eod_dns_deadline`]
+    /// end-of-data DNS work ran past [`SessionConfig::eod_dns_deadline`]
     /// (`stage`: dkim or dmarc). Logged at `warn`, like an SPF deadline.
     ///
     /// Returns the `451` reply.
     fn eod_dns_timed_out(&self, stage: &str) -> smtp::Control {
         warn!(
             stage,
-            limit_ms = u64::try_from(self.eod_dns_deadline.as_millis()).unwrap_or(u64::MAX),
+            limit_ms = u64::try_from(self.cfg.eod_dns_deadline.as_millis()).unwrap_or(u64::MAX),
             "end-of-data DNS checks exceeded their time limit; temporary failure"
         );
         smtp::Control::tempfail(EOD_DNS_TIMEOUT)

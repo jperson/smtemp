@@ -588,7 +588,7 @@ impl FileAuthority {
     /// # Errors
     ///
     /// The file cannot be read, parsed or validated (see
-    /// [`FileAuthority::load`]) — the server should refuse to start
+    /// `FileAuthority::load`) — the server should refuse to start
     /// rather than guess at recipient policy.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();

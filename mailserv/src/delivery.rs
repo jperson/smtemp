@@ -88,7 +88,7 @@ const USAGE_CACHE_ENTRIES: usize = 10_000;
 /// Maildir delivery: one maildir per routing mailbox, under
 /// `{root}/{domain}/{local}/` (both lowercased). Each copy is written to
 /// `tmp/`, fsynced, and hard-linked into `new/` as
-/// `{queue_id}.{envelope-address tag}.eml` (see [`address_tag`]), so the file name
+/// `{queue_id}.{envelope-address tag}.eml` (see `address_tag`), so the file name
 /// records which address the copy was for; the sink creates `tmp/` and
 /// `new/` on first delivery.
 #[derive(Debug, Clone)]
@@ -494,7 +494,7 @@ pub fn with_trace_headers(meta: &SpoolMeta, raw: &[u8]) -> Vec<u8> {
 /// - `dmarc=pass|fail header.from=<domain>`, or `dmarc=none` when the
 ///   From domain publishes no policy.
 ///
-/// Every value is reduced to header-safe characters ([`header_token`]),
+/// Every value is reduced to header-safe characters (`header_token`),
 /// since signature tags and names come from the sender.
 pub fn authentication_results(meta: &SpoolMeta) -> String {
     let mut results: Vec<String> = Vec::new();
@@ -640,6 +640,11 @@ pub fn sweep_sink_debris_now(sink: &dyn DeliverySink) -> usize {
     sweep_sink_debris(sink, crate::clock::unix_now())
 }
 
+/// [`drain_at`] now: one drain pass over `spool` into `sink`.
+///
+/// # Errors
+///
+/// As [`drain_at`].
 pub fn drain_once(spool: &dyn SpoolQueue, sink: &dyn DeliverySink) -> Result<DrainStats> {
     drain_at(spool, sink, crate::clock::unix_now())
 }
@@ -754,6 +759,77 @@ pub fn drain_at(spool: &dyn SpoolQueue, sink: &dyn DeliverySink, now: u64) -> Re
         }
     }
     Ok(stats)
+}
+
+/// Drain passes (one a minute) between sweeps of the maildirs' crash
+/// debris: hourly.
+const SINK_SWEEP_EVERY_PASSES: u64 = 60;
+
+/// Start the queue drain over `disk_spool` into `sink`, as a task on the
+/// current runtime.
+pub fn spawn_drain(disk_spool: Arc<crate::spool::DiskSpool>, sink: Arc<dyn DeliverySink>) {
+    // The drain is the retry engine: it delivers whatever the fast path
+    // could not (crashes, sink failures), removes fully delivered
+    // messages, retries failures with backoff, and dead-letters messages
+    // still failing after the queue lifetime; each pass also sweeps old
+    // uncommitted crash debris from the spool. The first pass runs
+    // immediately at startup (recovering anything queued before a
+    // restart); later passes run every 60 s. Delivery failures inside a
+    // pass leave the message queued; a spool I/O error ends that pass,
+    // is logged here, and the next pass retries.
+    {
+        let spool = disk_spool.clone();
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut passes: u64 = 0;
+            loop {
+                ticker.tick().await;
+                // The maildirs' crash debris is swept at startup and then
+                // hourly (it walks every mailbox), the spool's every pass.
+                let sweep_sink = passes.is_multiple_of(SINK_SWEEP_EVERY_PASSES);
+                passes += 1;
+                let pass = tokio::task::spawn_blocking({
+                    let spool = spool.clone();
+                    let sink = sink.clone();
+                    move || {
+                        if sweep_sink {
+                            sweep_sink_debris_now(&*sink);
+                        }
+                        drain_once(&*spool, &*sink)
+                    }
+                })
+                .await;
+                match pass {
+                    // Logged whenever the queue is not empty, so a backlog
+                    // (a delivery outage) is visible every pass and can be
+                    // alerted on (`queued` > 0 for a sustained period).
+                    Ok(Ok(stats))
+                        if stats.delivered
+                            + stats.retrying
+                            + stats.dead_lettered
+                            + stats.deferred
+                            + stats.debris_removed
+                            > 0 =>
+                    {
+                        tracing::info!(
+                            delivered = stats.delivered,
+                            retrying = stats.retrying,
+                            deferred = stats.deferred,
+                            dead_lettered = stats.dead_lettered,
+                            debris_removed = stats.debris_removed,
+                            queued = stats.retrying + stats.deferred,
+                            "drain pass"
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "drain pass failed"),
+                    Err(e) => tracing::warn!(error = %e, "drain task panicked"),
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]

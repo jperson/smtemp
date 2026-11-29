@@ -5,24 +5,24 @@ use serde::Serialize;
 
 /// One DKIM verification outcome, summarized for structured logging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub(crate) struct DkimSummary {
+pub struct DkimSummary {
     /// Signing domain (`d=`).
-    pub(crate) domain: String,
+    pub domain: String,
     /// Key selector (`s=`).
-    pub(crate) selector: String,
+    pub selector: String,
     /// Whether the body hash (`bh=`) matched.
-    pub(crate) body_hash_ok: bool,
+    pub body_hash_ok: bool,
     /// Whether the signature verified against the published key.
-    pub(crate) signature_ok: bool,
+    pub signature_ok: bool,
     /// True only when both the body hash and the signature verify.
-    pub(crate) verified: bool,
+    pub verified: bool,
     /// Why verification failed, when it did.
-    pub(crate) error: Option<String>,
+    pub error: Option<String>,
     /// Whether that failure may change on retry (the key lookup got no
     /// definite answer; see `dkim::DkimError::is_temporary`). Absent in
     /// spool files from before this field existed.
     #[serde(default)]
-    pub(crate) temporary: bool,
+    pub temporary: bool,
 }
 
 impl From<&dkim::DkimResult<'_>> for DkimSummary {
@@ -49,19 +49,19 @@ impl From<&dkim::DkimResult<'_>> for DkimSummary {
 
 /// One DMARC verification outcome, summarized for structured logging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub(crate) struct DmarcSummary {
+pub struct DmarcSummary {
     /// The RFC 5322 From domain the policy was looked up for.
-    pub(crate) from_domain: String,
+    pub from_domain: String,
     /// The applied policy (p= or sp=).
-    pub(crate) policy: dmarc::DmarcPolicy,
+    pub policy: dmarc::DmarcPolicy,
     /// Whether an SPF pass aligned with the From domain.
-    pub(crate) spf_aligned: bool,
+    pub spf_aligned: bool,
     /// Whether a verified DKIM signature aligned with the From domain.
-    pub(crate) dkim_aligned: bool,
+    pub dkim_aligned: bool,
     /// Whether DMARC passed (either alignment).
-    pub(crate) pass: bool,
+    pub pass: bool,
     /// What we did: "pass", "quarantine", or "reject".
-    pub(crate) action: dmarc::Action,
+    pub action: dmarc::Action,
 }
 
 /// The longest DKIM error text kept in a summary (the spool metadata and

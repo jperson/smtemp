@@ -26,7 +26,7 @@ use crate::{delivery, spool};
 /// The spool write failed: refuse temporarily, so the sender retries.
 const QUEUEING_FAILED: &[u8] = b"451 4.3.0 Error: queueing failed, try again later\r\n";
 
-impl UserSession<'_> {
+impl UserSession {
     /// Finish the transaction in progress: run the end-of-data checks,
     /// spool the message with its trace headers, and start the fast-path
     /// delivery. The transaction is taken out of the session first, so it
@@ -370,7 +370,7 @@ impl UserSession<'_> {
         // Our verdict headers go on top; a sender's forged copies of
         // them (claiming this server's authserv-id) are removed first.
         let message =
-            delivery::with_trace_headers(&meta, &strip_forged_verdicts(&raw, self.domain));
+            delivery::with_trace_headers(&meta, &strip_forged_verdicts(&raw, &self.domain));
         // Only the final message is needed from here on: holding the
         // received copy too would double this session's memory while
         // the spool writes.

@@ -1,7 +1,10 @@
-//! The server: startup (TLS, DNS, AUTH, authority, spool and delivery),
-//! the listeners and privilege drop, the accept loop and its connection
-//! limits, signal handling (graceful shutdown, credentials reload), and
+//! The server: the privileged startup (TLS, DNS, AUTH, the listeners),
+//! the privilege drop, the accept loop and its connection limits, signal
+//! handling (graceful shutdown, credentials reload), and
 //! [`handle_connection`], which drives one session over its connection.
+//! It runs any [`SmtpSession`](smtp::SmtpSession), made for each
+//! connection by the closure given to [`Server::run`]; it doesn't build
+//! sessions itself.
 
 use anyhow::Result;
 use std::collections::HashSet;
@@ -14,16 +17,11 @@ use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
-use crate::authority::RecipientResolver as _;
 use crate::config::Config;
-use crate::session::{END_OF_DATA_DNS_DEADLINE, ListenerMode, SessionConfig, UserSession};
+use crate::session::ListenerMode;
 use crate::tls::{build_tls_acceptor, load_resolver_ca, tls_handshake};
-use crate::{auth, authority, delivery, fsutil, limit, privdrop, quota, spool};
-use smtp::SmtpSession as _;
-
-/// Drain passes (one a minute) between sweeps of the maildirs' crash
-/// debris: hourly.
-const SINK_SWEEP_EVERY_PASSES: u64 = 60;
+use crate::{auth, fsutil, limit, privdrop};
+use smtp::SmtpSession;
 
 /// How long past its `max-conn-duration-ms` deadline a connection task
 /// may run before it is dropped. The session ends itself at the deadline
@@ -33,111 +31,231 @@ const SINK_SWEEP_EVERY_PASSES: u64 = 60;
 /// and its reply.
 pub(crate) const CONNECTION_BACKSTOP_GRACE: Duration = Duration::from_secs(120);
 
-/// Fast-path deliveries that may run at once, server-wide, after their
-/// replies were sent. Beyond this the drain delivers.
-pub(crate) const MAX_FAST_PATH_DELIVERIES: usize = 64;
+/// A server in its privileged startup phase: the configuration is
+/// resolved, and the TLS acceptor, the DNS client (with its resolver CA)
+/// and the AUTH credentials are loaded and every listener is bound, all
+/// with the starting privileges. [`Startup::drop_privileges`] gives the
+/// [`Server`] that runs.
+///
+/// The two steps are separate so the caller sets up its sessions'
+/// configuration in between: after the drop, so that the stores it opens belong to the
+/// service user.
+pub struct Startup {
+    /// The resolved configuration.
+    config: Config,
+    /// What was read and bound with the starting privileges.
+    privileged: Privileged,
+}
 
-/// How often the DNS client's metrics are logged.
-pub(crate) const DNS_STATS_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Log the metrics of DNS client `dns` once per [`DNS_STATS_INTERVAL`]
-/// while it is being used, together with the counters of `dns_limit`
-/// (DESIGN §9: the signals for sizing `--dns-connections` and
-/// `--max-dns-per-ip`). Counters are cumulative; the peaks cover the
-/// interval just ended. Quiet intervals (no new queries) are skipped.
-/// Runs forever; spawn it as a task.
-pub(crate) async fn report_dns_stats(dns: Arc<dns::DnsClient>, dns_limit: Arc<limit::DnsLimiter>) {
-    let mut ticker = tokio::time::interval(DNS_STATS_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await; // the first tick fires immediately
-    let mut last_queries = 0;
-    loop {
-        ticker.tick().await;
-        let s = dns.stats();
-        let l = dns_limit.stats();
-        dns.reset_peaks();
-        if s.queries == last_queries {
-            continue;
-        }
-        last_queries = s.queries;
-        let misses = s.queries - s.cache_hits;
+impl Startup {
+    /// Make new files private (umask), then do the privileged startup
+    /// work for `config`: TLS files, the resolver CA, the credentials
+    /// file, the privilege plan, and binding every listener.
+    ///
+    /// # Errors
+    ///
+    /// Unreadable or invalid TLS, CA or credentials files;
+    /// `--auth-senders` without credentials; an unknown service user; a
+    /// failed bind.
+    pub async fn prepare(config: Config) -> Result<Self> {
+        // Anything created without an explicit mode is private to the
+        // service user. The spool and maildirs also set 0600/0700
+        // explicitly.
+        privdrop::restrict_umask();
+        let privileged = prepare_privileged(&config).await?;
         info!(
-            queries = s.queries,
-            cache_hits = s.cache_hits,
-            connects = s.connects,
-            connect_failures = s.connect_failures,
-            exchanges_ok = s.exchanges_ok,
-            exchange_errors = s.exchange_errors,
-            timeouts = s.timeouts,
-            late_replies = s.late_replies,
-            waits = s.waits,
-            wait_mean_us = s.wait_total_us.checked_div(misses).unwrap_or(0),
-            wait_max_us = s.wait_max_us,
-            waiting = s.waiting,
-            in_flight = s.in_flight,
-            peak_in_flight = s.peak_in_flight,
-            connections = dns.connections(),
-            max_in_flight = dns.max_in_flight(),
-            ip_limit_waits = l.waits,
-            ip_limit_refusals = l.refusals,
-            ip_limit_active_ips = l.active_ips,
-            max_dns_per_ip = dns_limit.per_ip(),
-            "dns stats"
+            resolver = %config.resolver,
+            resolver_ca = config.resolver_ca.as_deref().unwrap_or("(public roots only)"),
+            connections = privileged.dns_client.connections(),
+            max_in_flight = privileged.dns_client.max_in_flight(),
+            spf_deadline_ms = u64::try_from(spf::EVALUATION_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+            max_dns_per_ip = config.max_dns_per_ip,
+            "DNS-over-TLS client ready (pipelined connections, TTL cache)"
         );
+        Ok(Startup { config, privileged })
+    }
+
+    /// Drop to the service user (when running as root), first creating
+    /// the spool and maildir directories owned by it, and check the
+    /// storage paths. Everything after this runs without root.
+    ///
+    /// # Errors
+    ///
+    /// A storage directory can't be created, or the drop fails.
+    pub fn drop_privileges(self) -> Result<Server> {
+        let Startup { config, privileged } = self;
+        let Privileged {
+            acceptor,
+            dns_client,
+            auth,
+            local_domains,
+            drop_to,
+            listeners,
+        } = privileged;
+        drop_privileges(&config, drop_to.as_ref())?;
+        warn_storage_paths(&config);
+        Ok(Server {
+            config,
+            acceptor,
+            dns_client,
+            auth,
+            local_domains,
+            listeners,
+        })
     }
 }
 
-/// Run the server with `config`: build the TLS acceptor and DNS client,
-/// load the credentials, bind the listeners (dropping root privileges
-/// right after), open the authority, spool and maildirs, start the drain
-/// and DNS-stats tasks, then accept connections until SIGTERM/SIGINT and
-/// shut down gracefully. SIGHUP reloads the credentials file.
-///
-/// # Errors
-///
-/// Any startup failure: an unreadable or invalid TLS certificate,
-/// resolver CA, credentials or authority file; a failed bind or privilege
-/// drop; or a spool or maildir that cannot be created. Once accepting,
-/// per-connection errors are logged, not returned.
-pub(crate) async fn run(config: Config) -> Result<()> {
-    let Privileged {
-        acceptor,
-        dns_client,
-        auth,
-        local_domains,
-        drop_to,
-        listeners,
-    } = prepare_privileged(&config).await?;
-    drop_privileges(&config, drop_to.as_ref())?;
+/// A server past its privilege drop: bound, and ready to serve the
+/// sessions it is given ([`Server::run`]). What startup loaded is
+/// available to configure them with.
+pub struct Server {
+    /// The resolved configuration.
+    config: Config,
+    /// The TLS acceptor, when a certificate is configured.
+    acceptor: Option<Arc<TlsAcceptor>>,
+    /// The shared DNS client.
+    dns_client: Arc<dns::DnsClient>,
+    /// AUTH credentials and grants; SIGHUP reloads them.
+    auth: Option<Arc<auth::AuthConfig>>,
+    /// `domain` plus `local-domains`, lowercased.
+    local_domains: HashSet<String>,
+    /// The bound listeners.
+    listeners: Listeners,
+}
 
-    let authority = open_authority(&config, &local_domains)?;
-    let (disk_spool, spool, sink) = open_storage(&config)?;
-    spawn_drain(disk_spool, Arc::clone(&sink));
-    let svc = Services::build(&config, acceptor, dns_client, auth, authority, spool, sink);
-    log_listening(&config);
+impl Server {
+    /// The resolved configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
 
-    // Graceful shutdown: SIGTERM or SIGINT stops the accept loop;
-    // sessions are told through `shutdown_rx` (see `shutdown_signal`).
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut signals = ShutdownSignals::new()?;
-    // SIGHUP reloads the credentials file. Installing the handler also
-    // stops SIGHUP from terminating the process.
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    /// The shared DNS client (DNS-over-TLS, pipelined, with a TTL cache).
+    pub fn dns(&self) -> &Arc<dns::DnsClient> {
+        &self.dns_client
+    }
 
-    let signal = accept_loop(
-        &config,
-        &svc,
-        &listeners,
-        &shutdown_rx,
-        &mut signals,
-        &mut hup,
-    )
-    .await;
-    graceful_shutdown(&config, &svc, listeners, shutdown_tx, signal, &mut signals).await;
-    // Returning drops the runtime, which still waits for blocking work
-    // already running (an fsync in a spool write or a delivery), so files
-    // are never left half-written.
-    Ok(())
+    /// `domain` plus `local-domains`, lowercased.
+    pub fn local_domains(&self) -> &HashSet<String> {
+        &self.local_domains
+    }
+
+    /// The AUTH credentials, when configured. The server keeps them so
+    /// SIGHUP can reload them.
+    pub(crate) fn auth(&self) -> Option<&Arc<auth::AuthConfig>> {
+        self.auth.as_ref()
+    }
+
+    /// Accept connections until SIGTERM/SIGINT, each served by the
+    /// session `new_session` returns for it, then shut down gracefully.
+    /// The server-wide and per-IP connection limits apply before
+    /// `new_session` is called. It runs in the connection's own task, not
+    /// in the accept loop. SIGHUP reloads the credentials file.
+    ///
+    /// # Errors
+    ///
+    /// A signal handler can't be installed. Once accepting,
+    /// per-connection errors are logged, not returned.
+    pub async fn run<F, S>(self, new_session: F) -> Result<()>
+    where
+        F: Fn(smtp::Connection) -> S + Send + Sync + 'static,
+        S: SmtpSession + Send + 'static,
+    {
+        let admission = Admission::new(&self.config);
+        log_listening(&self.config);
+
+        // Graceful shutdown: SIGTERM or SIGINT stops the accept loop;
+        // sessions are told through `shutdown_rx` (see `shutdown_signal`).
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut signals = ShutdownSignals::new()?;
+        // SIGHUP reloads the credentials file. Installing the handler
+        // also stops SIGHUP from terminating the process.
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
+        let signal = accept_loop(
+            &self,
+            &admission,
+            Arc::new(new_session),
+            &shutdown_rx,
+            &mut signals,
+            &mut hup,
+        )
+        .await;
+        let Server {
+            config, listeners, ..
+        } = self;
+        graceful_shutdown(
+            &config,
+            &admission.global_capacity,
+            listeners,
+            shutdown_tx,
+            signal,
+            &mut signals,
+        )
+        .await;
+        // Returning drops the runtime, which still waits for blocking
+        // work already running (an fsync in a spool write or a delivery),
+        // so files are never left half-written.
+        Ok(())
+    }
+}
+
+/// The accept loop's connection limits, applied before any session work.
+struct Admission {
+    /// Per-IP concurrency and connection-rate budgets.
+    limiter: Arc<limit::ConnectionLimiter>,
+    /// The server-wide connection cap (one permit per session).
+    global_capacity: Arc<tokio::sync::Semaphore>,
+    /// The pool of refusal tasks.
+    refuse_capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl Admission {
+    /// The limits `config` sets.
+    fn new(config: &Config) -> Self {
+        Admission {
+            limiter: Arc::new(limit::ConnectionLimiter::new(
+                config.max_conn_per_ip,
+                config.max_conn_rate_per_ip,
+                Duration::from_secs(60),
+            )),
+            global_capacity: Arc::new(tokio::sync::Semaphore::new(config.max_connections as usize)),
+            // Refusals must never run inline in the accept loop: each can
+            // take up to ~2.5 s (the courtesy write + drain), so an
+            // attacker holding the connection budgets could stall every
+            // subsequent accept and starve legitimate senders almost for
+            // free. Refusals run in spawned tasks, capped by this small
+            // permit pool; when it is exhausted the socket is simply
+            // closed.
+            refuse_capacity: Arc::new(tokio::sync::Semaphore::new(32)),
+        }
+    }
+}
+
+/// Warn about storage paths that would surprise an operator: relative
+/// ones, and directories other users can access.
+fn warn_storage_paths(config: &Config) {
+    for (what, dir) in [
+        ("spool", &config.spool_dir),
+        ("maildir", &config.maildir_dir),
+    ] {
+        let resolved = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+        if std::path::Path::new(dir).is_relative() {
+            warn!(
+                what,
+                configured = %dir,
+                resolved = %resolved.display(),
+                "storage path is relative to the working directory; configure an absolute path"
+            );
+        }
+        if let Some(bits) = fsutil::shared_bits(&resolved) {
+            warn!(
+                what,
+                path = %resolved.display(),
+                open_bits = %format!("{bits:03o}"),
+                "storage directory is accessible to other users; consider chmod 700"
+            );
+        }
+    }
 }
 
 /// The listening sockets: the MX port, and the optional submission ports.
@@ -333,316 +451,6 @@ fn drop_privileges(config: &Config, drop_to: Option<&privdrop::Identity>) -> Res
     Ok(())
 }
 
-/// The recipient authority: the configured file, or the static
-/// `local_domains` fallback (testing only).
-///
-/// # Errors
-///
-/// The authority file can't be read or is invalid.
-fn open_authority(
-    config: &Config,
-    local_domains: &HashSet<String>,
-) -> Result<Arc<dyn authority::RecipientResolver>> {
-    // The recipient authority: a JSON file when configured — the
-    // console's publishing format, hot-reloaded — otherwise the static
-    // fallback for --local-domains (every local-part accepts).
-    if config.authority.is_some() && config.local_domains.is_some() {
-        warn!("--local-domains is ignored: the authority file owns the hosted-domain list");
-    }
-    let authority: Arc<dyn authority::RecipientResolver> = match &config.authority {
-        Some(path) => {
-            let a = authority::FileAuthority::open(path)?;
-            info!(backend = a.name(), file = %path, "recipient authority ready");
-            Arc::new(a)
-        }
-        None => {
-            let a =
-                authority::StaticAuthority::new(local_domains.iter().cloned().collect::<Vec<_>>());
-            // Testing only: a privileged SMTP port without an authority
-            // file is already a startup error (config::resolve_config).
-            warn!(
-                backend = a.name(),
-                domains = local_domains.len(),
-                "no authority file; static per-address fallback (any local-part accepts) \
-                 — testing only, never for an internet-facing MX"
-            );
-            Arc::new(a)
-        }
-    };
-
-    Ok(authority)
-}
-
-/// Open the spool (as the disk spool for the drain and as the sessions'
-/// writer) and the maildir sink, and warn about storage paths that would
-/// surprise an operator.
-///
-/// # Errors
-///
-/// The spool or maildir root can't be created.
-#[allow(clippy::type_complexity)] // the three handles are returned together once
-fn open_storage(
-    config: &Config,
-) -> Result<(
-    Arc<spool::DiskSpool>,
-    Arc<dyn spool::SpoolWriter>,
-    Arc<dyn delivery::DeliverySink>,
-)> {
-    // Local disk spool, no payload encryption (`spool::PayloadEncryptor`
-    // is the seam for user-held keys; none is configured).
-    let disk_spool = Arc::new(spool::DiskSpool::open(&config.spool_dir, None)?);
-    let spool: Arc<dyn spool::SpoolWriter> = disk_spool.clone();
-    info!(backend = spool.name(), spool_dir = %config.spool_dir, "spool ready");
-
-    let sink: Arc<dyn delivery::DeliverySink> =
-        Arc::new(delivery::MaildirSink::open(&config.maildir_dir)?);
-    info!(backend = sink.name(), maildir_dir = %config.maildir_dir, "delivery ready");
-
-    // Storage paths: say where mail really goes, and flag setups that
-    // would surprise an operator.
-    for (what, dir) in [
-        ("spool", &config.spool_dir),
-        ("maildir", &config.maildir_dir),
-    ] {
-        let resolved = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
-        if std::path::Path::new(dir).is_relative() {
-            warn!(
-                what,
-                configured = %dir,
-                resolved = %resolved.display(),
-                "storage path is relative to the working directory; configure an absolute path"
-            );
-        }
-        if let Some(bits) = fsutil::shared_bits(&resolved) {
-            warn!(
-                what,
-                path = %resolved.display(),
-                open_bits = %format!("{bits:03o}"),
-                "storage directory is accessible to other users; consider chmod 700"
-            );
-        }
-    }
-
-    Ok((disk_spool, spool, sink))
-}
-
-/// Start the queue drain over `disk_spool` into `sink`.
-fn spawn_drain(disk_spool: Arc<spool::DiskSpool>, sink: Arc<dyn delivery::DeliverySink>) {
-    // The drain is the retry engine: it delivers whatever the fast path
-    // could not (crashes, sink failures), removes fully delivered
-    // messages, retries failures with backoff, and dead-letters messages
-    // still failing after the queue lifetime; each pass also sweeps old
-    // uncommitted crash debris from the spool. The first pass runs
-    // immediately at startup (recovering anything queued before a
-    // restart); later passes run every 60 s. Delivery failures inside a
-    // pass leave the message queued; a spool I/O error ends that pass,
-    // is logged here, and the next pass retries.
-    {
-        let spool = disk_spool.clone();
-        let sink = sink.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut passes: u64 = 0;
-            loop {
-                ticker.tick().await;
-                // The maildirs' crash debris is swept at startup and then
-                // hourly (it walks every mailbox), the spool's every pass.
-                let sweep_sink = passes.is_multiple_of(SINK_SWEEP_EVERY_PASSES);
-                passes += 1;
-                let pass = tokio::task::spawn_blocking({
-                    let spool = spool.clone();
-                    let sink = sink.clone();
-                    move || {
-                        if sweep_sink {
-                            delivery::sweep_sink_debris_now(&*sink);
-                        }
-                        delivery::drain_once(&*spool, &*sink)
-                    }
-                })
-                .await;
-                match pass {
-                    // Logged whenever the queue is not empty, so a backlog
-                    // (a delivery outage) is visible every pass and can be
-                    // alerted on (`queued` > 0 for a sustained period).
-                    Ok(Ok(stats))
-                        if stats.delivered
-                            + stats.retrying
-                            + stats.dead_lettered
-                            + stats.deferred
-                            + stats.debris_removed
-                            > 0 =>
-                    {
-                        info!(
-                            delivered = stats.delivered,
-                            retrying = stats.retrying,
-                            deferred = stats.deferred,
-                            dead_lettered = stats.dead_lettered,
-                            debris_removed = stats.debris_removed,
-                            queued = stats.retrying + stats.deferred,
-                            "drain pass"
-                        );
-                    }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => warn!(error = %e, "drain pass failed"),
-                    Err(e) => warn!(error = %e, "drain task panicked"),
-                }
-            }
-        });
-    }
-}
-
-/// Everything the accept loop and the sessions share.
-struct Services {
-    /// The TLS acceptor, when a certificate is configured.
-    acceptor: Option<Arc<TlsAcceptor>>,
-    /// AUTH credentials and grants.
-    auth: Option<Arc<auth::AuthConfig>>,
-    /// The recipient authority.
-    authority: Arc<dyn authority::RecipientResolver>,
-    /// The shared DNS client.
-    dns_client: Arc<dns::DnsClient>,
-    /// The per-IP share of DNS work.
-    dns_limit: Arc<limit::DnsLimiter>,
-    /// The spool sessions write to.
-    spool: Arc<dyn spool::SpoolWriter>,
-    /// The delivery sink (fast path, quota usage).
-    sink: Arc<dyn delivery::DeliverySink>,
-    /// Per-IP connection budgets.
-    limiter: Arc<limit::ConnectionLimiter>,
-    /// The server-wide connection cap (one permit per session).
-    global_capacity: Arc<tokio::sync::Semaphore>,
-    /// The pool of refusal tasks.
-    refuse_capacity: Arc<tokio::sync::Semaphore>,
-    /// Fast-path deliveries in flight.
-    fast_path: Arc<tokio::sync::Semaphore>,
-    /// Refused-recipient limits.
-    probing: Arc<limit::ProbeLimits>,
-    /// Mailbox quota and free-disk floor.
-    storage: Arc<quota::StorageLimits>,
-}
-
-impl Services {
-    /// Build the shared limits around the opened stores, load the Public
-    /// Suffix List, start the DNS metrics task, and log the DNS and
-    /// storage setup.
-    fn build(
-        config: &Config,
-        acceptor: Option<Arc<TlsAcceptor>>,
-        dns_client: Arc<dns::DnsClient>,
-        auth: Option<Arc<auth::AuthConfig>>,
-        authority: Arc<dyn authority::RecipientResolver>,
-        spool: Arc<dyn spool::SpoolWriter>,
-        sink: Arc<dyn delivery::DeliverySink>,
-    ) -> Self {
-        info!(
-            resolver = %config.resolver,
-            resolver_ca = config.resolver_ca.as_deref().unwrap_or("(public roots only)"),
-            connections = dns_client.connections(),
-            max_in_flight = dns_client.max_in_flight(),
-            spf_deadline_ms = u64::try_from(spf::EVALUATION_DEADLINE.as_millis()).unwrap_or(u64::MAX),
-            max_dns_per_ip = config.max_dns_per_ip,
-            "DNS-over-TLS client ready (pipelined connections, TTL cache)"
-        );
-        // Per-source-IP share of DNS work (DESIGN §9): one client must
-        // not fill the shared resolver capacity with its own slow lookups.
-        let dns_limit = Arc::new(limit::DnsLimiter::new(
-            config.max_dns_per_ip,
-            limit::DNS_LIMIT_WAIT,
-        ));
-        tokio::spawn(report_dns_stats(dns_client.clone(), dns_limit.clone()));
-
-        // Connection caps: a server-wide semaphore plus per-IP
-        // concurrency and connection-rate budgets, enforced in the accept
-        // loop before any session work.
-        let limiter = Arc::new(limit::ConnectionLimiter::new(
-            config.max_conn_per_ip,
-            config.max_conn_rate_per_ip,
-            Duration::from_secs(60),
-        ));
-        let global_capacity =
-            Arc::new(tokio::sync::Semaphore::new(config.max_connections as usize));
-        // Refusals must never run inline in the accept loop: each can take
-        // up to ~2.5 s (the courtesy write + drain), so an attacker holding
-        // the connection budgets could stall every subsequent accept and
-        // starve legitimate senders almost for free. Refusals run in spawned
-        // tasks, capped by this small permit pool; when it is exhausted the
-        // socket is simply closed.
-        let refuse_capacity = Arc::new(tokio::sync::Semaphore::new(32));
-        let fast_path = Arc::new(tokio::sync::Semaphore::new(MAX_FAST_PATH_DELIVERIES));
-        // The Public Suffix List (relaxed DMARC alignment, display-name
-        // checks): parsed now, not during the first message.
-        let rules = dmarc::psl::load();
-        info!(
-            rules,
-            version = dmarc::psl::version().unwrap_or("unknown"),
-            "public suffix list loaded"
-        );
-        let probing = Arc::new(limit::ProbeLimits::new(
-            config.max_refused_rcpt_per_session,
-            config.max_refused_rcpt_per_ip,
-        ));
-        let storage = Arc::new(quota::StorageLimits {
-            mailbox_quota: config.mailbox_quota_bytes,
-            min_free_disk: config.min_free_disk_bytes,
-            watched: vec![
-                std::path::PathBuf::from(&config.spool_dir),
-                std::path::PathBuf::from(&config.maildir_dir),
-            ],
-        });
-        if let Some((dir, free)) = storage.low_disk() {
-            warn!(
-                dir = %dir.display(),
-                free_bytes = free,
-                min_free_disk_bytes = config.min_free_disk_bytes,
-                "starting below the free-disk floor: new mail is deferred until space is freed"
-            );
-        }
-
-        Services {
-            acceptor,
-            auth,
-            authority,
-            dns_client,
-            dns_limit,
-            spool,
-            sink,
-            limiter,
-            global_capacity,
-            refuse_capacity,
-            fast_path,
-            probing,
-            storage,
-        }
-    }
-
-    /// The configuration for one session that must end by `deadline` and
-    /// hears about shutdown through `shutdown`.
-    fn session_config(
-        &self,
-        config: &Config,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-        deadline: Instant,
-    ) -> SessionConfig {
-        SessionConfig {
-            domain: config.domain.clone(),
-            max_data: config.max_data_bytes,
-            auth: self.auth.clone(),
-            authority: Arc::clone(&self.authority),
-            dns: Arc::clone(&self.dns_client),
-            dns_limit: Arc::clone(&self.dns_limit),
-            eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-            shutdown,
-            spool: Arc::clone(&self.spool),
-            sink: Arc::clone(&self.sink),
-            deadline: Some(deadline),
-            fast_path: Arc::clone(&self.fast_path),
-            storage: Arc::clone(&self.storage),
-            probing: Arc::clone(&self.probing),
-        }
-    }
-}
-
 /// Log the effective listener and limit settings.
 fn log_listening(config: &Config) {
     info!(
@@ -653,6 +461,7 @@ fn log_listening(config: &Config) {
         domain = %config.domain,
         resolver = %config.resolver,
         spool_dir = %config.spool_dir,
+        maildir_dir = %config.maildir_dir,
         max_connections = config.max_connections,
         max_conn_per_ip = config.max_conn_per_ip,
         mailbox_quota_bytes = ?config.mailbox_quota_bytes,
@@ -665,18 +474,24 @@ fn log_listening(config: &Config) {
 }
 
 /// Accept connections on every listener until a shutdown signal, applying
-/// the connection limits and spawning one task per session. SIGHUP
-/// reloads the credentials.
+/// the connection limits and spawning one task per connection, whose
+/// session `new_session` returns. SIGHUP reloads the credentials.
 ///
 /// Returns the name of the signal that stopped it.
-async fn accept_loop(
-    config: &Config,
-    svc: &Services,
-    listeners: &Listeners,
+async fn accept_loop<F, S>(
+    server: &Server,
+    admission: &Admission,
+    new_session: Arc<F>,
     shutdown_rx: &tokio::sync::watch::Receiver<bool>,
     signals: &mut ShutdownSignals,
     hup: &mut tokio::signal::unix::Signal,
-) -> &'static str {
+) -> &'static str
+where
+    F: Fn(smtp::Connection) -> S + Send + Sync + 'static,
+    S: SmtpSession + Send + 'static,
+{
+    let config = &server.config;
+    let listeners = &server.listeners;
     loop {
         // A transient accept error (e.g. EMFILE under load) must not
         // terminate the server; back off briefly and keep going.
@@ -686,7 +501,7 @@ async fn accept_loop(
             biased;
             signal = signals.recv() => break signal,
             Some(()) = hup.recv() => {
-                reload_credentials(svc.auth.clone());
+                reload_credentials(server.auth().cloned());
                 continue;
             }
             accepted = listeners.mx.accept() => (accepted, ListenerMode::Mx),
@@ -707,14 +522,14 @@ async fn accept_loop(
 
         // Server-wide concurrency cap: over-capacity connections get a
         // 421 and are closed without entering a session.
-        let permit = match Arc::clone(&svc.global_capacity).try_acquire_owned() {
+        let permit = match Arc::clone(&admission.global_capacity).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 warn!(peer = %peer, "connection refused: server at capacity");
                 spawn_refusal(
                     stream,
                     b"421 4.7.0 Service not available, try again later\r\n",
-                    &svc.refuse_capacity,
+                    &admission.refuse_capacity,
                 );
                 continue;
             }
@@ -723,20 +538,28 @@ async fn accept_loop(
         // Per-IP concurrency and connection-rate budgets. The slot gives
         // the IP's count back when it is dropped, however the connection
         // task ends (a panic included).
-        let slot = match svc.limiter.admit(ip) {
+        let slot = match admission.limiter.admit(ip) {
             Ok(slot) => slot,
             Err(reason) => {
                 warn!(peer = %peer, "connection refused: per-IP limit reached");
-                spawn_refusal(stream, reason.reply(), &svc.refuse_capacity);
+                spawn_refusal(stream, reason.reply(), &admission.refuse_capacity);
                 drop(permit);
                 continue;
             }
         };
 
-        let acceptor = svc.acceptor.clone();
+        let acceptor = server.acceptor.clone();
         let max_read_ms = config.max_read_duration_ms;
         let deadline = Instant::now() + Duration::from_millis(config.max_conn_duration_ms);
-        let session_cfg = svc.session_config(config, shutdown_rx.clone(), deadline);
+        let connection = smtp::Connection {
+            peer,
+            mode,
+            starttls_available: acceptor.is_some() && mode != ListenerMode::Submissions,
+            deadline: Some(deadline),
+            shutdown: shutdown_rx.clone(),
+        };
+        let new_session = Arc::clone(&new_session);
+        let domain = config.domain.clone();
 
         tokio::spawn(async move {
             // The session enforces `deadline` itself, between reads, so a
@@ -745,7 +568,15 @@ async fn accept_loop(
             // (a TLS handshake or a reply write that never completes).
             let result = timeout_at(
                 deadline + CONNECTION_BACKSTOP_GRACE,
-                handle_connection(stream, acceptor, max_read_ms, session_cfg, mode),
+                handle_connection(
+                    stream,
+                    acceptor,
+                    max_read_ms,
+                    peer,
+                    mode,
+                    new_session(connection),
+                    &domain,
+                ),
             )
             .await;
 
@@ -769,13 +600,12 @@ async fn accept_loop(
 /// second signal skips the wait).
 async fn graceful_shutdown(
     config: &Config,
-    svc: &Services,
+    global_capacity: &tokio::sync::Semaphore,
     listeners: Listeners,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     signal: &'static str,
     signals: &mut ShutdownSignals,
 ) {
-    let global_capacity = &svc.global_capacity;
     // Graceful shutdown. Stop accepting: closing the listener makes
     // the kernel refuse new connections, and other MXs or a later retry
     // take the mail. Then tell every session: idle ones get 421 now, and
@@ -1021,17 +851,16 @@ pub(crate) fn canonical_peer(peer: SocketAddr) -> SocketAddr {
 /// The peer address is unavailable, an implicit-TLS listener has no
 /// acceptor, the protocol loop fails (I/O error), or the session record
 /// cannot be serialized.
-pub(crate) async fn handle_connection(
+pub(crate) async fn handle_connection<S: SmtpSession + Send>(
     stream: TcpStream,
     acceptor: Option<Arc<TlsAcceptor>>,
     max_read_ms: u64,
-    cfg: SessionConfig,
+    peer: SocketAddr,
     mode: ListenerMode,
+    mut session: S,
+    domain: &str,
 ) -> Result<()> {
-    let peer = canonical_peer(stream.peer_addr()?);
     let implicit_tls = mode == ListenerMode::Submissions;
-    let mut session = UserSession::new(peer, acceptor.is_some() && !implicit_tls, &cfg);
-    session.mode = mode;
     let mut session_state = smtp::SessionState::default();
 
     if implicit_tls {
@@ -1048,7 +877,7 @@ pub(crate) async fn handle_connection(
             .run(
                 &mut tls_stream,
                 &peer,
-                &cfg.domain,
+                domain,
                 &max_read_ms,
                 &mut session_state,
             )
@@ -1056,13 +885,7 @@ pub(crate) async fn handle_connection(
     } else {
         let mut stream = BufReader::new(stream);
         let end = session
-            .run(
-                &mut stream,
-                &peer,
-                &cfg.domain,
-                &max_read_ms,
-                &mut session_state,
-            )
+            .run(&mut stream, &peer, domain, &max_read_ms, &mut session_state)
             .await?;
 
         if end == smtp::EndReason::TlsHandshake {
@@ -1088,7 +911,7 @@ pub(crate) async fn handle_connection(
                 .run(
                     &mut tls_stream,
                     &peer,
-                    &cfg.domain,
+                    domain,
                     &max_read_ms,
                     &mut session_state,
                 )
@@ -1096,12 +919,7 @@ pub(crate) async fn handle_connection(
         }
     }
 
-    info!(
-        tls = session.tls_active,
-        messages = session.message_count,
-        "{}",
-        serde_json::to_string(&session)?
-    );
+    session.closed().await;
     Ok(())
 }
 
@@ -1114,6 +932,7 @@ mod tests {
     use crate::session::*;
     use crate::testutil::*;
     use crate::tls::tls_acceptor_from_pem;
+    use crate::{authority, delivery, spool};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt as _, BufReader};
@@ -1178,7 +997,7 @@ mod tests {
             // None, no DMARC policy.
             ..test_session(spawn_nxdomain_resolver().await)
         };
-        spawn_server_with(mode, acceptor, cfg).await
+        spawn_server_with(mode, acceptor, cfg, None).await
     }
 
     /// Serve one connection on an ephemeral port as a `mode` listener with
@@ -1189,12 +1008,24 @@ mod tests {
         mode: ListenerMode,
         acceptor: Option<Arc<TlsAcceptor>>,
         cfg: SessionConfig,
+        deadline: Option<Instant>,
     ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            if let Ok((stream, _peer)) = listener.accept().await {
-                let _ = handle_connection(stream, acceptor, 5000, cfg, mode).await;
+            if let Ok((stream, peer)) = listener.accept().await {
+                let connection = smtp::Connection {
+                    peer: canonical_peer(peer),
+                    mode,
+                    starttls_available: acceptor.is_some() && mode != ListenerMode::Submissions,
+                    deadline,
+                    shutdown: no_shutdown(),
+                };
+                let domain = cfg.domain.clone();
+                let peer = connection.peer;
+                let session = UserSession::new(connection, Arc::new(cfg));
+                let _ =
+                    handle_connection(stream, acceptor, 5000, peer, mode, session, &domain).await;
             }
         });
         addr
@@ -1712,8 +1543,8 @@ mod tests {
         };
         cfg.dns = spawn_nxdomain_resolver().await;
         cfg.authority = Arc::new(authority::StaticAuthority::new(vec!["example.org".into()]));
-        cfg.deadline = Some(Instant::now() + Duration::from_millis(600));
-        let addr = spawn_server_with(ListenerMode::Mx, None, cfg).await;
+        let deadline = Some(Instant::now() + Duration::from_millis(600));
+        let addr = spawn_server_with(ListenerMode::Mx, None, cfg, deadline).await;
 
         let mut client = BufReader::new(TestTcpStream::connect(addr).await.unwrap());
         read_reply(&mut client).await;

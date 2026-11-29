@@ -264,91 +264,91 @@ fn validate_domain(domain: String) -> Result<String> {
 
 /// Fully resolved server configuration (CLI > file > built-in defaults).
 #[derive(Debug, Clone)]
-pub(crate) struct Config {
+pub struct Config {
     /// Listen address (default 0.0.0.0).
-    pub(crate) host: String,
+    pub host: String,
     /// Listen port (default [`DEFAULT_PORT`]).
-    pub(crate) port: u16,
+    pub port: u16,
     /// STARTTLS submission port, if enabled (normally 587).
-    pub(crate) submission_port: Option<u16>,
+    pub submission_port: Option<u16>,
     /// Implicit-TLS submission port, if enabled (normally 465).
-    pub(crate) submissions_port: Option<u16>,
+    pub submissions_port: Option<u16>,
     /// This server's domain.
-    pub(crate) domain: String,
+    pub domain: String,
     /// Server-wide message size limit (default [`DEFAULT_MAX_DATA_BYTES`]).
-    pub(crate) max_data_bytes: usize,
+    pub max_data_bytes: usize,
     /// Default per-mailbox storage quota (default
     /// [`DEFAULT_MAILBOX_QUOTA_BYTES`]), for mailboxes the authority sets
     /// none for; `None` when set to 0.
-    pub(crate) mailbox_quota_bytes: Option<u64>,
+    pub mailbox_quota_bytes: Option<u64>,
     /// Free-space floor for the spool and maildir filesystems (default
     /// [`DEFAULT_MIN_FREE_DISK_BYTES`]); `None` when set to 0.
-    pub(crate) min_free_disk_bytes: Option<u64>,
+    pub min_free_disk_bytes: Option<u64>,
     /// Refused recipients per connection (default
-    /// [`limit::DEFAULT_REFUSED_RCPT_PER_SESSION`]; 0: no limit).
-    pub(crate) max_refused_rcpt_per_session: u32,
+    /// `limit::DEFAULT_REFUSED_RCPT_PER_SESSION`; 0: no limit).
+    pub max_refused_rcpt_per_session: u32,
     /// Refused recipients per source IP per window (default
-    /// [`limit::DEFAULT_REFUSED_RCPT_PER_IP`]; 0: no limit).
-    pub(crate) max_refused_rcpt_per_ip: u32,
+    /// `limit::DEFAULT_REFUSED_RCPT_PER_IP`; 0: no limit).
+    pub max_refused_rcpt_per_ip: u32,
     /// Whole-connection time limit (default
     /// [`DEFAULT_MAX_CONN_DURATION_MS`]).
-    pub(crate) max_conn_duration_ms: u64,
+    pub max_conn_duration_ms: u64,
     /// Per-read idle time limit (default 15 s).
-    pub(crate) max_read_duration_ms: u64,
+    pub max_read_duration_ms: u64,
     /// Server-wide concurrent connections (default
     /// [`DEFAULT_MAX_CONNECTIONS`]).
-    pub(crate) max_connections: u32,
+    pub max_connections: u32,
     /// Concurrent connections per source IP (default 10).
-    pub(crate) max_conn_per_ip: u32,
+    pub max_conn_per_ip: u32,
     /// New connections per source IP per 60 s window (default 60).
-    pub(crate) max_conn_rate_per_ip: u32,
+    pub max_conn_rate_per_ip: u32,
     /// Concurrent DNS-backed checks per source IP (default
-    /// [`limit::DEFAULT_DNS_PER_IP`]).
-    pub(crate) max_dns_per_ip: usize,
+    /// `limit::DEFAULT_DNS_PER_IP`).
+    pub max_dns_per_ip: usize,
     /// PEM certificate for STARTTLS.
-    pub(crate) tls_cert: Option<String>,
+    pub tls_cert: Option<String>,
     /// PEM private key for STARTTLS.
-    pub(crate) tls_key: Option<String>,
+    pub tls_key: Option<String>,
     /// AUTH credentials file (see `auth::AuthConfig::load`); reloaded on
     /// SIGHUP.
-    pub(crate) auth_users_file: Option<String>,
+    pub auth_users_file: Option<String>,
     /// Sender grants for AUTH logins (`auth::SenderGrants` spec).
-    pub(crate) auth_senders: Option<String>,
+    pub auth_senders: Option<String>,
     /// DNS-over-TLS resolver address; always resolved (default 1.1.1.1).
-    pub(crate) resolver: Ipv4Addr,
+    pub resolver: Ipv4Addr,
     /// Extra CA certificates (PEM file) trusted for the resolver, on top
     /// of the public roots; None trusts the public roots only.
-    pub(crate) resolver_ca: Option<String>,
+    pub resolver_ca: Option<String>,
     /// Pipelined DoT connections to the resolver (default
     /// [`dns::DEFAULT_CONNECTIONS`]).
-    pub(crate) dns_connections: usize,
+    pub dns_connections: usize,
     /// Queue directory for accepted messages (default
     /// [`DEFAULT_SPOOL_DIR`]).
-    pub(crate) spool_dir: String,
+    pub spool_dir: String,
     /// Local delivery root (default [`DEFAULT_MAILDIR_DIR`]).
-    pub(crate) maildir_dir: String,
+    pub maildir_dir: String,
     /// Comma-separated hosted domains for the static authority; None
     /// means `domain` only.
-    pub(crate) local_domains: Option<String>,
+    pub local_domains: Option<String>,
     /// Recipient authority file; None uses the static fallback built
     /// from `local_domains`.
-    pub(crate) authority: Option<String>,
+    pub authority: Option<String>,
     /// User to drop to after binding, when started as root.
-    pub(crate) user: Option<String>,
+    pub user: Option<String>,
     /// Group for `user` (default: the user's primary group).
-    pub(crate) group: Option<String>,
+    pub group: Option<String>,
     /// How long in-progress sessions may run after SIGTERM/SIGINT.
-    pub(crate) shutdown_grace_ms: u64,
+    pub shutdown_grace_ms: u64,
 }
 
 /// The default DNS-over-TLS resolver.
-pub(crate) const DEFAULT_RESOLVER: &str = "1.1.1.1";
+pub const DEFAULT_RESOLVER: &str = "1.1.1.1";
 
 /// The default listening port: 25, the MX port (RFC 5321 §4.5.4.2).
 /// Binding it needs root or `CAP_NET_BIND_SERVICE`; as root, `--user` is
 /// required so privileges are dropped right after binding. Use
 /// `--port 2525` to test as an ordinary user.
-pub(crate) const DEFAULT_PORT: u16 = 25;
+pub const DEFAULT_PORT: u16 = 25;
 
 /// The default per-message size limit: 10 MiB, in line with Postfix's
 /// 10,240,000-byte `message_size_limit` default. Large enough for typical
@@ -356,16 +356,16 @@ pub(crate) const DEFAULT_PORT: u16 = 25;
 /// session buffers about twice this during DATA, see DEPLOYMENT.md) for
 /// more. Hosted domains can set a lower limit of
 /// their own (`max-message-bytes` in the authority file).
-pub(crate) const DEFAULT_MAX_DATA_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_MAX_DATA_BYTES: usize = 10 * 1024 * 1024;
 
 /// The default per-mailbox storage quota: 10 MiB, deliberately small until
 /// the server has run live. Mailboxes and domains can set their own in the
 /// authority file (`quota-bytes`).
-pub(crate) const DEFAULT_MAILBOX_QUOTA_BYTES: u64 = 10 * 1024 * 1024;
+pub const DEFAULT_MAILBOX_QUOTA_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The default free-space floor for the spool and maildir filesystems:
 /// 1 GiB, enough headroom for mail already accepted to be delivered.
-pub(crate) const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The default whole-connection time limit: 5 minutes. RFC 5321
 /// §4.5.3.2 recommends a 3-minute timeout per DATA block and 10 minutes
@@ -375,7 +375,7 @@ pub(crate) const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 /// Mbit) over a link of about 350 kbit/s or faster, after the DNS checks
 /// (at most about 20 s each for HELO SPF, MAIL SPF and end-of-data);
 /// per-read idleness is limited separately by `max-read-duration-ms`.
-pub(crate) const DEFAULT_MAX_CONN_DURATION_MS: u64 = 5 * 60 * 1000;
+pub const DEFAULT_MAX_CONN_DURATION_MS: u64 = 5 * 60 * 1000;
 
 /// The default server-wide connection limit: 100, the same as Postfix's
 /// `default_process_limit`. Each session can buffer up to about twice
@@ -383,31 +383,31 @@ pub(crate) const DEFAULT_MAX_CONN_DURATION_MS: u64 = 5 * 60 * 1000;
 /// bounds message buffers at about 2 GiB in the worst case; real
 /// concurrency in DATA is far lower. Over the limit, connections get
 /// `421` and retry.
-pub(crate) const DEFAULT_MAX_CONNECTIONS: u32 = 100;
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 100;
 
 /// The default shutdown grace period: 60 s. After SIGTERM/SIGINT, idle
 /// sessions get `421` at once and sessions mid-message finish theirs;
 /// whatever is still running after this long is closed. Below systemd's
 /// default `TimeoutStopSec` (90 s), so mailserv exits on its own terms.
-pub(crate) const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 60 * 1000;
+pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 60 * 1000;
 
 /// The default spool directory. Absolute, so it never depends on the
 /// working directory (systemd's default is `/`).
-pub(crate) const DEFAULT_SPOOL_DIR: &str = "/var/lib/mailserv/spool";
+pub const DEFAULT_SPOOL_DIR: &str = "/var/lib/mailserv/spool";
 
 /// The default maildir root. Absolute for the same reason.
-pub(crate) const DEFAULT_MAILDIR_DIR: &str = "/var/lib/mailserv/maildir";
+pub const DEFAULT_MAILDIR_DIR: &str = "/var/lib/mailserv/maildir";
 
 /// Read the config file named by `args` (if any) and resolve it with
-/// `args` (see [`resolve_config`]).
+/// `args` (see `resolve_config`).
 ///
 /// Returns the fully resolved [`Config`].
 ///
 /// # Errors
 ///
-/// The config file can't be read or isn't valid TOML for [`FileConfig`],
-/// or [`resolve_config`] fails.
-pub(crate) async fn load(args: Args) -> Result<Config> {
+/// The config file can't be read or isn't valid TOML for `FileConfig`,
+/// or `resolve_config` fails.
+pub async fn load(args: Args) -> Result<Config> {
     let file_config = match &args.config {
         Some(path) => {
             let raw = tokio::fs::read_to_string(path)

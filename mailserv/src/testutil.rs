@@ -121,7 +121,7 @@ pub(crate) fn size_limit_session(dir: &std::path::Path) -> SessionConfig {
 
 /// The baseline session configuration for tests: server domain
 /// `mail.test`, every local-part of `mail.test` accepted, a 1 MiB size
-/// limit, DNS through `dns`, default limits, no deadline, and test doubles
+/// limit, DNS through `dns`, default limits, and test doubles
 /// sink: an in-memory spool and a sink that holds all mail. Tests override fields with struct-update syntax:
 /// `SessionConfig { eod_dns_deadline: .., ..test_session(dns) }`.
 pub(crate) fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
@@ -138,10 +138,8 @@ pub(crate) fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
             limit::DNS_LIMIT_WAIT,
         )),
         eod_dns_deadline: END_OF_DATA_DNS_DEADLINE,
-        shutdown: no_shutdown(),
         spool: Arc::new(MemorySpool::default()),
         sink: Arc::new(HoldingSink),
-        deadline: None,
         fast_path: Arc::new(tokio::sync::Semaphore::new(16)),
         storage: Arc::new(crate::quota::StorageLimits::unlimited()),
         probing: Arc::new(limit::ProbeLimits::default()),

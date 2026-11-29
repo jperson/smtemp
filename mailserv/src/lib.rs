@@ -1,11 +1,18 @@
 //! `mailserv`: a receive-only SMTP server for hosted domains (with optional
-//! submission ports). The binary (`main.rs`) only parses arguments and sets
-//! up logging; everything else is here:
+//! submission ports). The binary (`main.rs`) composes the server from the
+//! parts here:
 //!
-//! - `config`: command-line and config-file settings;
-//! - `server`: startup, listeners, the accept loop, signals, and the
-//!   per-connection driver;
-//! - `session`: the SMTP policy for one connection;
+//! - [`load_config`]: command-line and config-file settings;
+//! - [`Startup`] and [`Server`]: the privileged startup, the privilege
+//!   drop, then the listeners, the accept loop, signals, and the
+//!   per-connection driver. [`Server::run`] takes a closure that returns
+//!   the session for each connection: any [`smtp::SmtpSession`];
+//! - [`UserSession`]: the built-in SMTP policy for one connection;
+//!   [`mx_session_config`] builds its settings from the configuration and
+//!   the [`Stores`];
+//! - the stores: [`DiskSpool`], [`MaildirSink`] (with the drain,
+//!   [`spawn_drain`]), and the recipient authority
+//!   ([`authority_from_config`]);
 //! - [`address`] and [`headers`]: envelope syntax and the raw header
 //!   checks, public so they can be fuzzed (`fuzz/`). They hold no state and
 //!   do no I/O;
@@ -17,10 +24,11 @@ pub mod address;
 pub mod headers;
 
 mod auth;
-mod authority;
+pub mod authority;
 mod clock;
-mod config;
-mod delivery;
+mod compose;
+pub mod config;
+pub mod delivery;
 mod fsutil;
 mod hashpw;
 mod limit;
@@ -29,13 +37,19 @@ mod privdrop;
 mod quota;
 mod server;
 mod session;
-mod spool;
+pub mod spool;
 #[cfg(test)]
 mod testutil;
 mod tls;
-mod verdict;
+pub mod verdict;
 
-pub use config::{Args, Command};
+pub use authority::RecipientResolver;
+pub use compose::{Stores, authority_from_config, mx_session_config};
+pub use config::{Args, Command, Config, load as load_config};
+pub use delivery::{DeliverySink, MaildirSink, spawn_drain};
+pub use server::{Server, Startup};
+pub use session::{SessionConfig, UserSession};
+pub use spool::{DiskSpool, SpoolWriter};
 
 /// Run the `hash-password` utility: read a password from stdin and print
 /// its argon2id hash.
@@ -45,20 +59,4 @@ pub use config::{Args, Command};
 /// stdin can't be read, or the password is empty.
 pub fn hash_password() -> anyhow::Result<()> {
     hashpw::run()
-}
-
-/// Run the server: make new files private (umask), resolve the
-/// configuration from `args` and the config file it names, and serve until
-/// a shutdown signal. Logging must already be set up.
-///
-/// # Errors
-///
-/// An unreadable or invalid config file, an invalid configuration, or a
-/// startup failure (TLS files, binding, privilege drop, storage).
-pub async fn serve(args: Args) -> anyhow::Result<()> {
-    // Anything created without an explicit mode is private to the service
-    // user. The spool and maildirs also set 0600/0700 explicitly.
-    privdrop::restrict_umask();
-    let config = config::load(args).await?;
-    server::run(config).await
 }

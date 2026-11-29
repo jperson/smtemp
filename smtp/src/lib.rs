@@ -189,6 +189,57 @@ impl Default for SessionState {
     }
 }
 
+/// The listener a connection arrived on: its role decides the policy a
+/// session applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerMode {
+    /// The MX listener (port 25): inbound mail from other servers. AUTH
+    /// is never offered or accepted.
+    Mx,
+    /// Message submission with STARTTLS (port 587, RFC 6409): AUTH is
+    /// offered after STARTTLS and required before MAIL FROM; HELO SPF is
+    /// not evaluated (clients send from arbitrary networks).
+    Submission,
+    /// Message submission over implicit TLS (port 465, RFC 8314): as
+    /// [`ListenerMode::Submission`], with TLS from the first byte.
+    Submissions,
+}
+
+impl ListenerMode {
+    /// Whether this is a submission listener (587 or 465).
+    pub fn is_submission(self) -> bool {
+        self != ListenerMode::Mx
+    }
+
+    /// The mode's name, as written in logs (`Mx`, `Submission`,
+    /// `Submissions`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ListenerMode::Mx => "Mx",
+            ListenerMode::Submission => "Submission",
+            ListenerMode::Submissions => "Submissions",
+        }
+    }
+}
+
+/// What a server tells a new session about its connection: whatever
+/// makes the session for an accepted connection is given this.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    /// The client's address.
+    pub peer: SocketAddr,
+    /// The listener the connection arrived on.
+    pub mode: ListenerMode,
+    /// Whether STARTTLS can be offered (a TLS acceptor is configured and
+    /// the connection isn't already TLS).
+    pub starttls_available: bool,
+    /// When the whole connection must end (see [`SmtpSession::deadline`]).
+    pub deadline: Option<Instant>,
+    /// Becomes `true` when the server shuts down (see
+    /// [`SmtpSession::shutdown_signal`]).
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
 /// Why the protocol loop returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndReason {
@@ -519,6 +570,15 @@ pub trait SmtpSession {
     /// message whose client then saw no reply (and would send again).
     fn deadline(&self) -> Option<Instant> {
         None
+    }
+
+    /// Called once by the connection driver after the session's protocol
+    /// loop has finished (QUIT, a closed stream, a time limit, a shutdown):
+    /// the place for the session's own end-of-connection work, such as
+    /// logging its record. Not called when a TLS handshake fails or the
+    /// stream fails with an I/O error. The default does nothing.
+    fn closed(&mut self) -> impl Future<Output = ()> + Send {
+        async {}
     }
 
     /// Serve one connection over `stream`: read bounded lines, run them

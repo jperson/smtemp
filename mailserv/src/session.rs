@@ -182,26 +182,11 @@ pub(crate) fn log_dns_busy(stage: &str) {
     );
 }
 
-/// Which listener a connection arrived on, which decides its policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum ListenerMode {
-    /// The MX listener (port 25): inbound mail from other servers. AUTH
-    /// is never offered or accepted.
-    Mx,
-    /// Message submission with STARTTLS (port 587, RFC 6409): AUTH is
-    /// offered after STARTTLS and required before MAIL FROM; HELO SPF is
-    /// not evaluated (clients send from arbitrary networks).
-    Submission,
-    /// Message submission over implicit TLS (port 465, RFC 8314): as
-    /// [`ListenerMode::Submission`], with TLS from the first byte.
-    Submissions,
-}
+pub(crate) use smtp::ListenerMode;
 
-impl ListenerMode {
-    /// Whether this is a submission listener (587 or 465).
-    fn is_submission(self) -> bool {
-        self != ListenerMode::Mx
-    }
+/// Serialize a [`ListenerMode`] by name in the session record.
+fn serialize_mode<S: serde::Serializer>(mode: &ListenerMode, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(mode.name())
 }
 
 /// `421` for a connection, or source IP, that has had too many recipients
@@ -294,7 +279,7 @@ impl Transaction {
 /// [`SessionConfig`] for its lifetime; serialized fields form the session
 /// log record.
 #[derive(Serialize)]
-pub(crate) struct UserSession<'session> {
+pub struct UserSession {
     /// The mail transaction in progress, from an accepted MAIL FROM to end
     /// of data or RSET; `None` between transactions. Everything that
     /// belongs to one message lives in it, so nothing outlives the message.
@@ -306,7 +291,7 @@ pub(crate) struct UserSession<'session> {
     /// Unique ID of this connection, for log correlation.
     pub session_id: Uuid,
     /// This server's domain.
-    domain: &'session str,
+    domain: String,
     /// The connected client.
     peer: SocketAddr,
 
@@ -330,6 +315,7 @@ pub(crate) struct UserSession<'session> {
     authenticated: Option<String>,
     /// The listener this connection arrived on (set by the driver;
     /// [`ListenerMode::Mx`] by default).
+    #[serde(serialize_with = "serialize_mode")]
     pub(crate) mode: ListenerMode,
     /// Failed AUTH attempts on this connection (capped at
     /// [`auth::MAX_FAILURES_PER_SESSION`]; survives STARTTLS).
@@ -357,22 +343,29 @@ pub(crate) struct UserSession<'session> {
     /// The shared configuration this session was created from: limits,
     /// the DNS client, AUTH, the authority, the spool and the sink.
     #[serde(skip_serializing)]
-    cfg: &'session SessionConfig,
+    cfg: Arc<SessionConfig>,
+    /// When the connection must end (see `SmtpSession::deadline`).
+    #[serde(skip_serializing)]
+    deadline: Option<Instant>,
+    /// Graceful-shutdown signal (see `SmtpSession::shutdown_signal`).
+    #[serde(skip_serializing)]
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
-impl<'session> UserSession<'session> {
-    /// A fresh session for a connection from `peer`, configured from
-    /// `cfg`. `starttls_available` says whether a TLS acceptor is
-    /// configured (so EHLO advertises STARTTLS).
-    pub(crate) fn new(
-        peer: SocketAddr,
-        starttls_available: bool,
-        cfg: &'session SessionConfig,
-    ) -> Self {
+impl UserSession {
+    /// A fresh session for the new `connection`, configured from `cfg`.
+    pub fn new(connection: smtp::Connection, cfg: Arc<SessionConfig>) -> Self {
+        let smtp::Connection {
+            peer,
+            mode,
+            starttls_available,
+            deadline,
+            shutdown,
+        } = connection;
         UserSession {
             session_id: Uuid::new_v4(),
 
-            domain: &cfg.domain,
+            domain: cfg.domain.clone(),
             peer,
 
             helo: None,
@@ -382,7 +375,7 @@ impl<'session> UserSession<'session> {
             tls_active: false,
             starttls_available,
             authenticated: None,
-            mode: ListenerMode::Mx,
+            mode,
             auth_failures: 0,
             auth_login_user: None,
             auth_pending: None,
@@ -391,6 +384,8 @@ impl<'session> UserSession<'session> {
             refused_rcpts: 0,
             txn: None,
             cfg,
+            deadline,
+            shutdown,
         }
     }
 
@@ -634,7 +629,7 @@ impl<'session> UserSession<'session> {
     }
 }
 
-impl smtp::SmtpSession for UserSession<'_> {
+impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn server_greet(&self) -> Vec<u8> {
         format!("220 {} SMTP service ready\r\n", self.domain).into_bytes()
@@ -1225,7 +1220,7 @@ impl smtp::SmtpSession for UserSession<'_> {
     }
 
     async fn shutdown_signal(&self) {
-        let mut shutdown = self.cfg.shutdown.clone();
+        let mut shutdown = self.shutdown.clone();
         // A sender dropped without ever signalling means no shutdown is
         // coming: never resolve.
         if shutdown.wait_for(|&down| down).await.is_err() {
@@ -1234,7 +1229,20 @@ impl smtp::SmtpSession for UserSession<'_> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.cfg.deadline
+        self.deadline
+    }
+
+    /// Log the session record: the connection's envelopes, verdicts and
+    /// TLS state (never message content).
+    async fn closed(&mut self) {
+        match serde_json::to_string(&*self) {
+            Ok(record) => info!(
+                tls = self.tls_active,
+                messages = self.message_count,
+                "{record}"
+            ),
+            Err(e) => warn!(error = %e, "session record could not be serialized"),
+        }
     }
 
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -1249,10 +1257,10 @@ impl smtp::SmtpSession for UserSession<'_> {
     }
 }
 
-/// Per-connection policy configuration, cheap to clone from the resolved
-/// server config for each accepted connection.
+/// The policy's configuration, shared by every session the server runs
+/// (one per server, behind an `Arc`).
 #[derive(Clone)]
-pub(crate) struct SessionConfig {
+pub struct SessionConfig {
     /// This server's domain.
     pub(crate) domain: String,
     /// Server-wide message size limit.
@@ -1270,17 +1278,10 @@ pub(crate) struct SessionConfig {
     /// lookups plus the DMARC policy fetch); [`END_OF_DATA_DNS_DEADLINE`]
     /// in production.
     pub(crate) eod_dns_deadline: Duration,
-    /// Becomes true when a graceful shutdown starts (sessions then end
-    /// with 421 between transactions).
-    pub(crate) shutdown: tokio::sync::watch::Receiver<bool>,
     /// Spool backend: every accepted message is written here before the 250.
     pub(crate) spool: Arc<dyn spool::SpoolWriter>,
     /// Delivery sink for the fast path and quota usage.
     pub(crate) sink: Arc<dyn delivery::DeliverySink>,
-    /// When the connection must end (`max-conn-duration-ms` after it was
-    /// accepted); None for no limit. Enforced cooperatively, between
-    /// reads (see [`smtp::SmtpSession::deadline`]).
-    pub(crate) deadline: Option<Instant>,
     /// Bounds the fast-path deliveries running after their replies were
     /// sent, server-wide. When none is free the fast path is skipped and
     /// the drain delivers the message.
@@ -1304,7 +1305,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    impl UserSession<'_> {
+    impl UserSession {
+        /// A session for an MX connection from `peer` over a copy of `cfg`,
+        /// with no deadline and no shutdown.
+        fn for_test(peer: SocketAddr, starttls_available: bool, cfg: &SessionConfig) -> Self {
+            let connection = smtp::Connection {
+                peer,
+                mode: ListenerMode::Mx,
+                starttls_available,
+                deadline: None,
+                shutdown: no_shutdown(),
+            };
+            UserSession::new(connection, Arc::new(cfg.clone()))
+        }
+
         /// Start a transaction as if MAIL FROM `from` had been accepted (no
         /// SPF evaluated), for tests that begin at RCPT or DATA.
         fn begin(&mut self, from: &str) {
@@ -1367,7 +1381,7 @@ mod tests {
             )))
         };
         let peer: SocketAddr = "192.0.2.7:40000".parse().unwrap();
-        let mut session = UserSession::new(peer, false, &cfg);
+        let mut session = UserSession::for_test(peer, false, &cfg);
 
         // Another session from the same IP holds its whole share.
         let held = dns_limit.acquire(peer.ip()).await.unwrap();
@@ -1410,7 +1424,7 @@ mod tests {
     async fn domain_size_limit_applies_to_its_recipients() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         let mut state = smtp::SmtpState::Ready;
         session.begin("x@sender.example");
 
@@ -1452,7 +1466,7 @@ mod tests {
     async fn recipients_with_different_limits_are_split() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
 
         assert!(session.rcpt_to("<a@small.example>").await.is_accept());
@@ -1485,7 +1499,7 @@ mod tests {
     async fn declared_size_is_checked_per_recipient() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
         // Over the server limit: refused at MAIL FROM (no DNS involved).
         assert_eq!(
@@ -1518,7 +1532,7 @@ mod tests {
             eod_dns_deadline: Duration::from_millis(300),
             ..test_session(spawn_silent_resolver().await)
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
         // DKIM stage: the key lookup for the signature never answers.
         session.begin("a@example.org");
@@ -1570,7 +1584,7 @@ mod tests {
     #[tokio::test]
     async fn dkim_verdicts_do_not_leak_across_messages() {
         let cfg = test_session(spawn_mock_dmarc_resolver().await);
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
         // Simulate message 1 on this connection: a genuinely verified
         // facebook.com signature (e.g. a replayed newsletter).
@@ -1606,7 +1620,7 @@ mod tests {
     #[tokio::test]
     async fn dmarc_lookup_failure_defers_instead_of_delivering() {
         let cfg = test_session(spawn_mock_dmarc_resolver_with(2).await);
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@attacker.example");
         session.t().data = b"From: ceo@victim.example\r\nSubject: spoof\r\n\r\nbody\r\n".to_vec();
         let control = session.end_data().await;
@@ -1621,7 +1635,7 @@ mod tests {
     async fn invalid_helo_is_rejected_and_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = tests::size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         let state = smtp::SmtpState::Idle;
         let (reply, next) = session
             .handler(&state, b"EHLO evil.example\rX-Injected: yes\r\n")
@@ -1661,7 +1675,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let cfg = session_cfg(dir.path());
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.tls_active = true;
         s.mode = ListenerMode::Submission;
         let state = smtp::SmtpState::Ready;
@@ -1697,7 +1711,7 @@ mod tests {
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         let dir = tempfile::tempdir().unwrap();
         let cfg = session_cfg(dir.path());
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.tls_active = true;
         s.mode = ListenerMode::Submission;
 
@@ -1732,7 +1746,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = session_cfg(dir.path());
         let auth = cfg.auth.clone().unwrap();
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.tls_active = true;
         s.mode = ListenerMode::Submission;
 
@@ -1762,7 +1776,7 @@ mod tests {
         let cfg = session_cfg(dir.path());
         let right = base64::engine::general_purpose::STANDARD.encode("\0alice\0pw");
 
-        let mut mx = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut mx = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         mx.tls_active = true;
         assert_eq!(
             mx.auth("PLAIN", Some(right.as_bytes())).await.into_reply(),
@@ -1770,7 +1784,7 @@ mod tests {
         );
         assert_eq!(mx.authenticated, None);
 
-        let mut sub = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut sub = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         sub.mode = ListenerMode::Submission;
         sub.tls_active = true;
         assert_eq!(
@@ -1793,7 +1807,7 @@ mod tests {
     async fn authenticated_mail_from_must_be_granted() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = session_cfg(dir.path());
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.mode = ListenerMode::Submission;
 
         s.authenticated = Some("alice".into());
@@ -1846,7 +1860,7 @@ mod tests {
             ("From: alice@example.org, ceo@victim.example", malformed),
             ("From: undisclosed:;", malformed),
         ] {
-            let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             s.authenticated = Some("alice".into());
             assert!(s.mail_from("<alice@example.org>").await.is_accept());
             assert!(s.rcpt_to("<a@small.example>").await.is_accept());
@@ -1892,7 +1906,7 @@ mod tests {
             // guard test below requires it to be accepted.)
             "Sender: anyone@sub.alice.example",
         ] {
-            let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             s.authenticated = Some("alice".into());
             assert!(s.mail_from("<alice@example.org>").await.is_accept());
             assert!(s.rcpt_to("<a@small.example>").await.is_accept());
@@ -1932,7 +1946,7 @@ mod tests {
             "Sender: someone@alice.example",
             "Reply-To: someone@elsewhere.example",
         ] {
-            let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             s.authenticated = Some("alice".into());
             assert!(s.mail_from("<alice@example.org>").await.is_accept());
             assert!(s.rcpt_to("<a@small.example>").await.is_accept());
@@ -1964,7 +1978,7 @@ mod tests {
         // The default sink holds mail, so the message is still queued below.
         cfg.spool = spool.clone();
 
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.authenticated = Some("alice".into());
         assert!(s.mail_from("<alice@example.org>").await.is_accept());
         assert!(s.rcpt_to("<a@small.example>").await.is_accept());
@@ -1991,7 +2005,7 @@ mod tests {
     async fn bare_cr_message_is_refused_before_dns() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = tests::size_limit_session(dir.path());
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.begin("a@evil.example");
         s.t().data =
             b"Subject: x\rFrom: CEO <ceo@victim.example>\r\nFrom: a@evil.example\r\n\r\nbody\r\n"
@@ -2012,7 +2026,7 @@ mod tests {
     async fn too_many_header_fields_are_refused_before_dns() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = tests::size_limit_session(dir.path());
-        let mut s = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         s.begin("a@evil.example");
         let mut data = b"From: a@evil.example\r\n".to_vec();
         data.extend_from_slice(&b"a:b\r\n".repeat(crate::headers::MAX_HEADER_FIELDS));
@@ -2033,7 +2047,7 @@ mod tests {
     async fn ehlo_resets_the_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
 
@@ -2051,7 +2065,7 @@ mod tests {
     async fn end_of_data_consumes_the_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = size_limit_session(dir.path());
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert_eq!(
             session.end_data().await,
             smtp::Control::reject(NO_RECIPIENTS)
@@ -2096,7 +2110,7 @@ mod tests {
             }),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
         session.begin("x@sender.example");
         assert_eq!(
@@ -2147,7 +2161,7 @@ mod tests {
             }),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
 
         // Declared 1500: 0, 1500 and 3000 pending fit; 4500 + 1500 doesn't.
         session.begin("x@sender.example");
@@ -2223,7 +2237,7 @@ mod tests {
             }),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         // A real MAIL FROM, so `SIZE=10` arrives the way a sender sends it.
         assert!(
             session
@@ -2311,7 +2325,7 @@ mod tests {
             spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         let junk = "ab.".repeat(20_000);
@@ -2357,7 +2371,7 @@ mod tests {
             dns: spawn_nxdomain_resolver().await,
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert_eq!(
             session.mail_from("<x@sender.example>").await,
             smtp::Control::tempfail(crate::quota::INSUFFICIENT_STORAGE)
@@ -2415,7 +2429,7 @@ mod tests {
             }),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
         assert!(session.rcpt_to("<roomy@q.example>").await.is_accept());
         assert!(session.rcpt_to("<open@q.example>").await.is_accept());
@@ -2435,7 +2449,7 @@ mod tests {
             probing: Arc::new(crate::limit::ProbeLimits::new(3, 0)),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
         for rcpt in ["<nobody@small.example>", "<ghost@small.example>"] {
             assert_eq!(
@@ -2471,7 +2485,7 @@ mod tests {
             probing: Arc::new(crate::limit::ProbeLimits::new(0, 2)),
             ..size_limit_session(dir.path())
         };
-        let mut first = UserSession::new("192.0.2.5:40000".parse().unwrap(), false, &cfg);
+        let mut first = UserSession::for_test("192.0.2.5:40000".parse().unwrap(), false, &cfg);
         first.begin("x@sender.example");
         for rcpt in ["<nobody@small.example>", "<ghost@small.example>"] {
             assert!(matches!(
@@ -2480,14 +2494,14 @@ mod tests {
             ));
         }
 
-        let mut again = UserSession::new("192.0.2.5:40001".parse().unwrap(), false, &cfg);
+        let mut again = UserSession::for_test("192.0.2.5:40001".parse().unwrap(), false, &cfg);
         again.begin("x@sender.example");
         assert_eq!(
             again.rcpt_to("<a@small.example>").await,
             smtp::Control::close(TOO_MANY_REFUSED)
         );
 
-        let mut other = UserSession::new("192.0.2.6:40000".parse().unwrap(), false, &cfg);
+        let mut other = UserSession::for_test("192.0.2.6:40000".parse().unwrap(), false, &cfg);
         other.begin("x@sender.example");
         assert!(other.rcpt_to("<a@small.example>").await.is_accept());
     }
@@ -2521,7 +2535,8 @@ mod tests {
             ("mta.bounce-example.org", true),
             ("mta.other-example.org", false),
         ] {
-            let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut session =
+                UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             assert!(session.helo(true, helo).await.is_accept());
             assert!(
                 session.mail_from("<>").await.is_accept(),
@@ -2550,7 +2565,7 @@ mod tests {
             spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@attacker.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         session.t().data =
@@ -2613,7 +2628,8 @@ mod tests {
                 dns,
                 ..size_limit_session(dir.path())
             };
-            let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut session =
+                UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             session.begin("x@sender.example");
             assert!(session.rcpt_to("<c@big.example>").await.is_accept());
             session.t().data = message.to_vec();
@@ -2676,7 +2692,7 @@ mod tests {
             spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@attacker.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         assert!(session.start_data().await.is_accept());
@@ -2725,7 +2741,7 @@ mod tests {
             spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@attacker.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         session.t().data = b"\t; dmarc=pass (our mail is safe)\r\n\
@@ -2782,7 +2798,8 @@ mod tests {
             "<ceo@paypal.com;>",  // a domain DNS refuses: never queried
             "<ceo@paypal.com@x>", // a one-label domain: no record, no Fail
         ] {
-            let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+            let mut session =
+                UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             let control = session.mail_from(path).await;
             assert!(
                 !control.is_accept(),
@@ -2792,7 +2809,7 @@ mod tests {
             );
         }
         // (For reference: the plain address is refused.)
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert!(matches!(
             session.mail_from("<ceo@paypal.com>").await,
             smtp::Control::Reject(_)
@@ -2815,7 +2832,7 @@ mod tests {
             spool: Arc::new(spool::DiskSpool::open(&spool_dir, None).unwrap()),
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@attacker.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         session.t().data = concat!(
@@ -2880,7 +2897,7 @@ mod tests {
             dns: spawn_nxdomain_resolver().await,
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         // 200 transactions, 100 distinct recipients each: MAIL FROM:<> with an
         // address-literal HELO costs no DNS, and a message with no From: is
         // refused before any lookup, so the only cost is the recipient check.
@@ -2907,7 +2924,7 @@ mod tests {
 
     /// End of data for one `From:` header, as an unauthenticated MX session.
     async fn sp_policy_verdict(cfg: &SessionConfig, from: &str) -> smtp::Control {
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, cfg);
         session.begin("x@sender.example");
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         session.t().data = format!("From: {from}\r\nSubject: t\r\n\r\nbody\r\n").into_bytes();
@@ -2976,7 +2993,7 @@ mod tests {
             .await,
             ..size_limit_session(dir.path())
         };
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         let message = b"DKIM-Signature: v=1; a=rsa-sha256; d=x.example; s=sel; h=From; \
                         bh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; b=AAAA\r\n\
                         DKIM-Signature: v=1; a=rsa-sha256; d=x.example; s=sel2; h=From; \
@@ -3033,7 +3050,7 @@ mod tests {
             mailbox_quota: Some(max_data as u64),
             ..crate::quota::StorageLimits::unlimited()
         });
-        let mut session = UserSession::new("127.0.0.1:40000".parse().unwrap(), false, &cfg);
+        let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         session.begin("x@sender.example");
         let mut deferred = Vec::new();
         for i in 0..3 {

@@ -1,8 +1,17 @@
-//! The `mailserv` binary: parse the command line, set up logging, and hand
-//! over to the library ([`mailserv::serve`]).
+//! The `mailserv` binary: parse the command line, set up logging, and
+//! compose the server: the stores, the session policy, and the listeners.
+//!
+//! This is the place to customize the server. Swap a store (say, a sink
+//! that writes some domains elsewhere), wrap the built-in [`UserSession`],
+//! or have the closure given to [`Server::run`] return any other
+//! [`smtp::SmtpSession`].
+//!
+//! [`UserSession`]: mailserv::UserSession
+//! [`Server::run`]: mailserv::Server::run
 
 use anyhow::Result;
 use clap::Parser as _;
+use std::sync::Arc;
 use tracing_bunyan_formatter::{BunyanFormattingLayer, JsonStorageLayer};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{EnvFilter, Registry};
@@ -12,7 +21,8 @@ use tracing_subscriber::{EnvFilter, Registry};
 ///
 /// # Errors
 ///
-/// Whatever [`mailserv::hash_password`] or [`mailserv::serve`] returns.
+/// Whatever [`mailserv::hash_password`] returns, or a configuration or
+/// startup failure.
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = mailserv::Args::parse();
@@ -34,5 +44,27 @@ async fn main() -> Result<()> {
         .with(bunyan_formatting_layer);
     tracing::subscriber::set_global_default(subscriber)?;
 
-    mailserv::serve(args).await
+    // Privileged: read the TLS key and credentials, bind the ports.
+    let config = mailserv::load_config(args).await?;
+    let server = mailserv::Startup::prepare(config)
+        .await?
+        .drop_privileges()?;
+
+    // Unprivileged from here: the stores belong to the service user.
+    let config = server.config();
+    let spool = Arc::new(mailserv::DiskSpool::open(&config.spool_dir, None)?);
+    let sink: Arc<dyn mailserv::DeliverySink> =
+        Arc::new(mailserv::MaildirSink::open(&config.maildir_dir)?);
+    mailserv::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
+
+    let stores = mailserv::Stores {
+        authority: mailserv::authority_from_config(&server)?,
+        spool,
+        sink,
+    };
+    let cfg = Arc::new(mailserv::mx_session_config(&server, stores));
+
+    server
+        .run(move |connection| mailserv::UserSession::new(connection, Arc::clone(&cfg)))
+        .await
 }

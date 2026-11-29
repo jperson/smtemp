@@ -322,13 +322,12 @@ restructured". Fix it now, while there is only one external path
 `parser/mod.rs` (or `spf/src/record.rs`) and re-export `parse` and
 `SpfMacroSubs` at `spf::`.
 
-### S7. Test layout is inconsistent — S
+### S7. Test layout — withdrawn
 
-`mailserv` uses sibling `session/tests.rs` and `server/tests.rs`. `smtp`
-(2,050 test lines in a 3,016-line `lib.rs`), `dns` (1,050), `spf` (1,050)
-and `mailparse` (790) keep large inline `mod tests`. Use one convention:
-move any test module over ~300 lines into `<module>/tests.rs`. After B5,
-put black-box SMTP-conversation tests in `mailserv/tests/`.
+This originally recommended moving test modules over ~300 lines into
+`<module>/tests.rs`. Withdrawn at the owner's direction: unit tests stay
+inline, at the bottom of the module they test, so they are found next to
+the code. When a module is split, its tests stay inline too.
 
 ---
 
@@ -525,7 +524,7 @@ A1 (with `MemorySpool`), A2 (`Reply`), S2.
 
 **Phase 3 — structure (3–5 days):**
 B5 (lib/bin), S1 (`server::run`), S3 (dns split + deku), S4 (dkim split),
-S5 (decide on mailparse typed), S7.
+S5 (decide on mailparse typed).
 
 **Phase 4 — TX readiness (when outbound work is scheduled):**
 B1 (`dns::Resolver`, AAAA), B2 (`smtp::server`, then `smtp::client`), B3
@@ -573,5 +572,5 @@ clean, and the fuzz workspace builds.
 | B5 lib/bin | Done: every module in the library; `main.rs` is parsing and logging, calling `mailserv::serve` / `mailserv::hash_password` |
 | S1 `server::run` | Done: 40 lines over `prepare_privileged`, `drop_privileges`, `open_authority`, `open_storage`, `spawn_drain`, `Services::build`, `accept_loop`, `graceful_shutdown`. Blocks moved verbatim (all 52 string literals unchanged), startup order unchanged; checked by running the binary (SMTP exchange, SIGHUP, SIGTERM) |
 | S5 `mailparse` typed view | Done: behind the `typed` feature (off by default); `pest`/`pest_derive` no longer in the server's build. CI's doc job uses `--all-features` |
-| S7 test layout | Done: the 8 inline test modules over 300 lines moved to `<module>/tests.rs` |
+| S7 test layout | Withdrawn and reverted: every test module moved out (the 8 over 300 lines, and the `dkim`/`dns` tests moved during their splits) is back inline, restored verbatim from `03000ae` |
 | Phase 4 (B1–B4, B6, A2's `Reply`) | Not started |

@@ -15,11 +15,11 @@
 //! consume capacity.
 //!
 //! The fixed-window counter trades precision for simplicity and O(1)
-//! state per IP. Past [`CONNECTION_SWEEP_AT`] tracked IPs, a new IP
+//! state per IP. Past `CONNECTION_SWEEP_AT` tracked IPs, a new IP
 //! first sweeps IPs with no active connections whose window has rolled
-//! over (at most once per window, capped at [`CONNECTION_SWEEP_EVERY`],
+//! over (at most once per window, capped at `CONNECTION_SWEEP_EVERY`,
 //! so churn cannot make every admission a full scan). Memory is
-//! hard-capped at [`CONNECTION_MAX_TRACKED`] IPs: with the table full of
+//! hard-capped at `CONNECTION_MAX_TRACKED` IPs: with the table full of
 //! live entries a new IP is admitted untracked — subject only to the
 //! server-wide connection cap — rather than growing the table with
 //! attacker-chosen addresses.

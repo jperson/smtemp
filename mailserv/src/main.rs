@@ -6,7 +6,7 @@
 //! or have the closure given to [`Server::run`] return any other
 //! [`smtp::SmtpSession`].
 //!
-//! [`UserSession`]: mailserv::UserSession
+//! [`UserSession`]: mx::UserSession
 //! [`Server::run`]: mailserv::Server::run
 
 use anyhow::Result;
@@ -52,10 +52,9 @@ async fn main() -> Result<()> {
 
     // Unprivileged from here: the stores belong to the service user.
     let config = server.config();
-    let spool = Arc::new(mailserv::DiskSpool::open(&config.spool_dir, None)?);
-    let sink: Arc<dyn mailserv::DeliverySink> =
-        Arc::new(mailserv::MaildirSink::open(&config.maildir_dir)?);
-    mailserv::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
+    let spool = Arc::new(mx::DiskSpool::open(&config.spool_dir, None)?);
+    let sink: Arc<dyn mx::DeliverySink> = Arc::new(mx::MaildirSink::open(&config.maildir_dir)?);
+    mx::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
 
     let stores = mailserv::Stores {
         authority: mailserv::authority_from_config(&server)?,
@@ -65,6 +64,6 @@ async fn main() -> Result<()> {
     let cfg = Arc::new(mailserv::mx_session_config(&server, stores));
 
     server
-        .run(move |connection| mailserv::UserSession::new(connection, Arc::clone(&cfg)))
+        .run(move |connection| mx::UserSession::new(connection, Arc::clone(&cfg)))
         .await
 }

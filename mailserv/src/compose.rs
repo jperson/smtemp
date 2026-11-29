@@ -1,5 +1,5 @@
 //! The stock composition: how `main` configures the built-in policy
-//! ([`UserSession`](crate::UserSession)) from a [`Server`]'s
+//! ([`UserSession`](mx::UserSession)) from a [`Server`]'s
 //! configuration.
 //! Nothing here is required. A custom `main` can call these, swap any
 //! part (another sink, another authority), or skip them and give
@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
-use crate::authority::{FileAuthority, RecipientResolver, StaticAuthority};
-use crate::delivery::DeliverySink;
 use crate::server::Server;
-use crate::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
-use crate::spool::SpoolWriter;
-use crate::{limit, quota};
+use mx::authority::{FileAuthority, RecipientResolver, StaticAuthority};
+use mx::delivery::DeliverySink;
+use mx::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
+use mx::spool::SpoolWriter;
+use mx::{limit, quota};
 
 /// Where the built-in policy looks up recipients and puts mail.
 pub struct Stores {
@@ -25,7 +25,7 @@ pub struct Stores {
     /// Spool: every accepted message is written here before the 250.
     pub spool: Arc<dyn SpoolWriter>,
     /// Delivery sink, for the fast path and quota usage. The drain
-    /// ([`spawn_drain`](crate::spawn_drain)) should deliver into the same
+    /// ([`spawn_drain`](mx::spawn_drain)) should deliver into the same
     /// one.
     pub sink: Arc<dyn DeliverySink>,
 }

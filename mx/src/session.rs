@@ -120,7 +120,7 @@ pub(crate) const EOD_DNS_TIMEOUT: &[u8] =
 /// `spf::EVALUATION_DEADLINE`; running out is a temporary failure, never a
 /// permanent rejection (skipping the checks would fail DMARC and reject
 /// legitimate mail).
-pub(crate) const END_OF_DATA_DNS_DEADLINE: Duration = Duration::from_secs(20);
+pub const END_OF_DATA_DNS_DEADLINE: Duration = Duration::from_secs(20);
 
 /// A recipient's mailbox usage couldn't be measured for its quota check
 /// (fail closed: the sender retries).
@@ -1262,34 +1262,34 @@ impl smtp::SmtpSession for UserSession {
 #[derive(Clone)]
 pub struct SessionConfig {
     /// This server's domain.
-    pub(crate) domain: String,
+    pub domain: String,
     /// Server-wide message size limit.
-    pub(crate) max_data: usize,
+    pub max_data: usize,
     /// AUTH configuration; `None` when AUTH is not configured.
-    pub(crate) auth: Option<Arc<auth::AuthConfig>>,
+    pub auth: Option<Arc<auth::AuthConfig>>,
     /// Recipient authority: hosted domains, policy modes, and the
     /// address-to-mailbox mapping.
-    pub(crate) authority: Arc<dyn authority::RecipientResolver>,
+    pub authority: Arc<dyn authority::RecipientResolver>,
     /// Shared DNS client used for SPF, DKIM key, and DMARC lookups.
-    pub(crate) dns: Arc<dns::DnsClient>,
+    pub dns: Arc<dns::DnsClient>,
     /// Per-source-IP limit on concurrent DNS-backed checks.
-    pub(crate) dns_limit: Arc<limit::DnsLimiter>,
+    pub dns_limit: Arc<limit::DnsLimiter>,
     /// Overall time limit for the DNS work at end-of-data (DKIM key
     /// lookups plus the DMARC policy fetch); [`END_OF_DATA_DNS_DEADLINE`]
     /// in production.
-    pub(crate) eod_dns_deadline: Duration,
+    pub eod_dns_deadline: Duration,
     /// Spool backend: every accepted message is written here before the 250.
-    pub(crate) spool: Arc<dyn spool::SpoolWriter>,
+    pub spool: Arc<dyn spool::SpoolWriter>,
     /// Delivery sink for the fast path and quota usage.
-    pub(crate) sink: Arc<dyn delivery::DeliverySink>,
+    pub sink: Arc<dyn delivery::DeliverySink>,
     /// Bounds the fast-path deliveries running after their replies were
     /// sent, server-wide. When none is free the fast path is skipped and
     /// the drain delivers the message.
-    pub(crate) fast_path: Arc<tokio::sync::Semaphore>,
+    pub fast_path: Arc<tokio::sync::Semaphore>,
     /// The mailbox quota and free-disk floor.
-    pub(crate) storage: Arc<StorageLimits>,
+    pub storage: Arc<StorageLimits>,
     /// The refused-recipient limits (per connection and per source IP).
-    pub(crate) probing: Arc<limit::ProbeLimits>,
+    pub probing: Arc<limit::ProbeLimits>,
 }
 
 mod message;

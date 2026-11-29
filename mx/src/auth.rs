@@ -299,7 +299,7 @@ impl std::fmt::Debug for AuthConfig {
 
 impl AuthConfig {
     /// Load the credentials file at `path` and combine it with the
-    /// `--auth-senders` spec `senders_spec` (see [`Logins::parse`] for both
+    /// `--auth-senders` spec `senders_spec` (see `Logins::parse` for both
     /// formats). The path and spec are kept for [`AuthConfig::reload`].
     ///
     /// The file must not be accessible to "other" users. Group access is
@@ -309,7 +309,7 @@ impl AuthConfig {
     /// # Errors
     ///
     /// The file can't be read, is accessible to other users, or fails
-    /// [`Logins::parse`] (strictly: a grant must name a login).
+    /// `Logins::parse` (strictly: a grant must name a login).
     pub fn load(path: &Path, senders_spec: Option<&str>) -> Result<Self> {
         let logins = Logins::load(path, senders_spec, true)?;
         Ok(Self::with_logins(
@@ -325,8 +325,8 @@ impl AuthConfig {
     ///
     /// # Errors
     ///
-    /// As [`Logins::parse`], strictly.
-    #[cfg(test)]
+    /// As `Logins::parse`, strictly.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn from_credentials(credentials: &str, senders_spec: Option<&str>) -> Result<Self> {
         let logins = Logins::parse(credentials, senders_spec, true)?;
         Ok(Self::with_logins(logins, None, senders_spec))
@@ -420,7 +420,7 @@ impl AuthConfig {
     }
 
     /// Returns the logins whose hash parameters are below OWASP's minimum
-    /// recommendations (see [`MIN_MEMORY_KIB`]), sorted, for a warning.
+    /// recommendations (see `MIN_MEMORY_KIB`), sorted, for a warning.
     /// They still work.
     pub fn weak_hash_users(&self) -> Vec<String> {
         let logins = self.current();
@@ -645,7 +645,7 @@ pub fn split_address(addr: &str) -> Option<(&str, &str)> {
 /// Hash `password` with the cheapest argon2id parameters (8 KiB, 1 pass),
 /// so tests stay fast. Verification uses each hash's own parameters, so
 /// these work everywhere a real hash does.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn test_hash(password: &str) -> String {
     let params = Params::new(8, 1, 1, None).expect("valid test parameters");
     hash_with(
@@ -657,8 +657,8 @@ pub(crate) fn test_hash(password: &str) -> String {
 
 /// A credentials file with one `user:hash` line per `(user, password)`
 /// pair, hashed with [`test_hash`].
-#[cfg(test)]
-pub(crate) fn test_credentials(users: &[(&str, &str)]) -> String {
+#[cfg(any(test, feature = "test-util"))]
+pub fn test_credentials(users: &[(&str, &str)]) -> String {
     users
         .iter()
         .map(|(user, pass)| format!("{user}:{}\n", test_hash(pass)))

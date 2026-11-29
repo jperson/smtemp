@@ -12,13 +12,13 @@ use crate::{authority, delivery, limit, spool};
 /// A shutdown receiver that never signals: its sender is already
 /// gone, so `shutdown_signal` stays pending (tests that aren't about
 /// shutdown).
-pub(crate) fn no_shutdown() -> tokio::sync::watch::Receiver<bool> {
+pub fn no_shutdown() -> tokio::sync::watch::Receiver<bool> {
     tokio::sync::watch::channel(false).1
 }
 
 /// Read one (possibly multiline) SMTP reply: lines until the
 /// `NNN ` final line (a dash after the code continues it).
-pub(crate) async fn read_reply<R>(reader: &mut BufReader<R>) -> Vec<String>
+pub async fn read_reply<R>(reader: &mut BufReader<R>) -> Vec<String>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -34,14 +34,14 @@ where
     }
 }
 
-pub(crate) use dns::testing::MockAnswer;
+pub use dns::testing::MockAnswer;
 
 /// Start a local DNS-over-TLS resolver ([`dns::testing::MockDot`]) that
 /// answers each query with `answer(name, qtype)`, so tests never depend on
 /// the network.
 ///
 /// Returns a client wired to it with the per-query timeout `timeout`.
-pub(crate) async fn spawn_mock_resolver(
+pub async fn spawn_mock_resolver(
     answer: impl Fn(&str, u16) -> MockAnswer + Send + Sync + 'static,
     timeout: Duration,
 ) -> Arc<dns::DnsClient> {
@@ -53,20 +53,20 @@ pub(crate) async fn spawn_mock_resolver(
 /// A mock resolver for which every name is NXDOMAIN, as the `.test`
 /// and `.example` domains the tests use are on the real DNS: SPF is
 /// None, there are no DKIM keys and no DMARC policy.
-pub(crate) async fn spawn_nxdomain_resolver() -> Arc<dns::DnsClient> {
+pub async fn spawn_nxdomain_resolver() -> Arc<dns::DnsClient> {
     spawn_mock_resolver(|_, _| MockAnswer::Rcode(3), Duration::from_secs(5)).await
 }
 
 /// A mock resolver for hermetic DMARC tests: every `_dmarc.*` TXT
 /// query is answered `v=DMARC1; p=reject`, everything else with an
 /// empty NOERROR answer.
-pub(crate) async fn spawn_mock_dmarc_resolver() -> Arc<dns::DnsClient> {
+pub async fn spawn_mock_dmarc_resolver() -> Arc<dns::DnsClient> {
     spawn_mock_dmarc_resolver_with(0).await
 }
 
 /// Like [`spawn_mock_dmarc_resolver`], but `_dmarc.*` TXT queries get
 /// `dmarc_rcode` (e.g. 2, SERVFAIL) with no answer when it is non-zero.
-pub(crate) async fn spawn_mock_dmarc_resolver_with(dmarc_rcode: u8) -> Arc<dns::DnsClient> {
+pub async fn spawn_mock_dmarc_resolver_with(dmarc_rcode: u8) -> Arc<dns::DnsClient> {
     spawn_mock_resolver(
         move |name, qtype| match (name.starts_with("_dmarc.") && qtype == 16, dmarc_rcode) {
             (true, 0) => MockAnswer::txt("v=DMARC1; p=reject"),
@@ -82,7 +82,7 @@ pub(crate) async fn spawn_mock_dmarc_resolver_with(dmarc_rcode: u8) -> Arc<dns::
 /// authoritative server that never responds, as seen through the
 /// resolver). The client's own per-query timeout is 30 s, so only the
 /// end-of-data deadline can end a check against it.
-pub(crate) async fn spawn_silent_resolver() -> Arc<dns::DnsClient> {
+pub async fn spawn_silent_resolver() -> Arc<dns::DnsClient> {
     spawn_mock_resolver(|_, _| MockAnswer::Silent, Duration::from_secs(30)).await
 }
 
@@ -90,7 +90,7 @@ pub(crate) async fn spawn_silent_resolver() -> Arc<dns::DnsClient> {
 /// (`small.example`, 2 KiB) and one without a limit (`big.example`),
 /// under a 1 MiB server limit. No DNS is used: SPF is skipped because
 /// the tests set the envelope sender directly.
-pub(crate) fn size_limit_session(dir: &std::path::Path) -> SessionConfig {
+pub fn size_limit_session(dir: &std::path::Path) -> SessionConfig {
     let path = dir.join("authority.json");
     std::fs::write(
         &path,
@@ -124,7 +124,7 @@ pub(crate) fn size_limit_session(dir: &std::path::Path) -> SessionConfig {
 /// limit, DNS through `dns`, default limits, and test doubles
 /// sink: an in-memory spool and a sink that holds all mail. Tests override fields with struct-update syntax:
 /// `SessionConfig { eod_dns_deadline: .., ..test_session(dns) }`.
-pub(crate) fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
+pub fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
     SessionConfig {
         domain: "mail.test".to_string(),
         max_data: 1024 * 1024,
@@ -149,13 +149,13 @@ pub(crate) fn test_session(dns: Arc<dns::DnsClient>) -> SessionConfig {
 /// A spool that keeps every written message in memory, for tests that
 /// don't need durability (see [`spool::DiskSpool`] for that).
 #[derive(Debug, Default)]
-pub(crate) struct MemorySpool {
+pub struct MemorySpool {
     messages: std::sync::Mutex<Vec<(spool::SpoolMeta, Vec<u8>)>>,
 }
 
 impl MemorySpool {
     /// The messages written and not removed, oldest first.
-    pub(crate) fn messages(&self) -> Vec<(spool::SpoolMeta, Vec<u8>)> {
+    pub fn messages(&self) -> Vec<(spool::SpoolMeta, Vec<u8>)> {
         crate::locks::lock(&self.messages).clone()
     }
 }
@@ -188,7 +188,7 @@ impl spool::SpoolWriter for MemorySpool {
 /// mail stays in the spool (as if the drain hadn't run yet). Every
 /// mailbox is empty.
 #[derive(Debug, Default)]
-pub(crate) struct HoldingSink;
+pub struct HoldingSink;
 
 impl delivery::DeliverySink for HoldingSink {
     fn name(&self) -> &str {

@@ -21,23 +21,23 @@ pub(crate) const INSUFFICIENT_STORAGE: &[u8] =
 
 /// The storage limits a session enforces.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StorageLimits {
+pub struct StorageLimits {
     /// The server's default mailbox quota, used when the authority sets
     /// none, or `None` for no default quota.
-    pub(crate) mailbox_quota: Option<u64>,
+    pub mailbox_quota: Option<u64>,
     /// The least free space the filesystems in `watched` must keep, or
     /// `None` for no check.
-    pub(crate) min_free_disk: Option<u64>,
+    pub min_free_disk: Option<u64>,
     /// Directories whose filesystems must keep `min_free_disk` free (the
     /// spool and the maildir root).
-    pub(crate) watched: Vec<PathBuf>,
+    pub watched: Vec<PathBuf>,
 }
 
 impl StorageLimits {
     /// No limits at all (tests, and a server configured with both set to
     /// 0).
-    #[cfg(test)]
-    pub(crate) fn unlimited() -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn unlimited() -> Self {
         Self::default()
     }
 
@@ -71,7 +71,7 @@ impl StorageLimits {
     /// or `None` when all have room (or there is no floor). A directory
     /// that can't be measured counts as full: failing closed only defers
     /// mail.
-    pub(crate) fn low_disk(&self) -> Option<(PathBuf, u64)> {
+    pub fn low_disk(&self) -> Option<(PathBuf, u64)> {
         let floor = self.min_free_disk?;
         self.watched.iter().find_map(|dir| {
             let free = crate::fsutil::free_bytes(dir).unwrap_or(0);

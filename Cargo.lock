@@ -741,23 +741,19 @@ name = "mailserv"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
  "base64",
  "clap",
- "dkim",
  "dmarc",
  "dns",
  "jiff",
  "libc",
- "mailparse",
+ "mx",
  "rcgen",
  "serde",
  "serde_json",
- "sha2",
  "smtp",
  "spf",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -765,7 +761,6 @@ dependencies = [
  "tracing-appender",
  "tracing-bunyan-formatter",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -792,6 +787,31 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "base64",
+ "dkim",
+ "dmarc",
+ "dns",
+ "jiff",
+ "libc",
+ "mailparse",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smtp",
+ "spf",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

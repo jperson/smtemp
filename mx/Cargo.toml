@@ -1,0 +1,40 @@
+[package]
+name = "mx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argon2 = { version = "0.5", features = ["std"] }
+base64.workspace = true
+dkim.workspace = true
+dmarc.workspace = true
+dns.workspace = true
+jiff.workspace = true
+libc.workspace = true
+mailparse.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smtp.workspace = true
+spf.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+uuid = { version = "1.10.0", features = ["v4", "fast-rng", "serde"] }
+
+[dev-dependencies]
+dns = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+# Paused-time tests (AUTH check-slot wait, AUDIT P9); test builds only.
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+# `mx::testutil`: mock resolvers, test session settings and in-memory
+# stores, for other crates' tests (the server's).
+test-util = ["dns/test-util"]
+
+[lints]
+workspace = true

@@ -19,7 +19,7 @@ dkim = { path = "../dkim" }
 spf = { path = "../spf" }
 dmarc = { path = "../dmarc" }
 dns = { path = "../dns" }
-mailserv = { path = "../mailserv" }
+mx = { path = "../mx" }
 
 [workspace]
 members = ["."]

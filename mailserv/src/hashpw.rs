@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
 
-use crate::auth;
+use mx::auth;
 
 /// Read a password from stdin and print its argon2id hash
 /// ([`auth::hash_password`]) to stdout, followed by a newline.

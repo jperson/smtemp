@@ -392,6 +392,11 @@ fn rfc5322_date(ts: jiff::Timestamp) -> String {
     jiff::fmt::rfc2822::to_string(&zoned).unwrap_or_else(|_| ts.to_string())
 }
 
+/// The software named in the `Received:` header's `by` clause. Written
+/// out rather than taken from the package name, which is this crate's
+/// (`mx`), not the server's.
+const RECEIVED_SOFTWARE: &str = "mailserv";
+
 /// Prepend the trace headers to the message `raw` as received, for the
 /// accepted message described by `meta` (whose `queue_id` must already be
 /// set). Called once, before the spool write.
@@ -448,7 +453,7 @@ pub fn with_trace_headers(meta: &SpoolMeta, raw: &[u8]) -> Vec<u8> {
         format!(
             "Received: from {helo} ({peer_ip})\r\n\tby {} ({}) with {protocol} id {};\r\n\t{date}\r\n",
             meta.server_domain,
-            env!("CARGO_PKG_NAME"),
+            RECEIVED_SOFTWARE,
             meta.queue_id,
         )
         .as_bytes(),

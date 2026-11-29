@@ -3,6 +3,7 @@ resolver = "2"
 
 members = [
     "mailserv",
+    "mx",
     "dnsq",
     "smtp",
     "dns",
@@ -29,6 +30,7 @@ dkim = { path = "dkim" }
 dmarc = { path = "dmarc" }
 dns = { path = "dns" }
 mailparse = { path = "mailparse" }
+mx = { path = "mx" }
 smtp = { path = "smtp" }
 spf = { path = "spf" }
 
@@ -37,6 +39,7 @@ base64 = "0.22.1"
 clap = { version = "4.5.15", features = ["derive"] }
 ipnet = "2.10.0"
 jiff = "0.2.5"
+libc = "0.2"
 pest = "2.7.15"
 pest_derive = { version = "2.7.15", features = ["grammar-extras"] }
 rcgen = "0.13"
@@ -44,9 +47,11 @@ rustls-pki-types = "1.8.0"
 serde = { version = "1.0.218", features = ["derive"] }
 serde_json = "1.0.128"
 sha2 = "0.10.8"
+tempfile = "3"
 thiserror = "2.0.12"
 tokio = "1.39.2"
 tokio-rustls = "0.26.0"
+tracing = "0.1.40"
 
 [workspace.lints.rust]
 missing_docs = "warn"

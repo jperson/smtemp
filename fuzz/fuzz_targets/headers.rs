@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mailserv::headers;
+use mx::headers;
 
 fuzz_target!(|raw: &[u8]| {
     // The scanner: spans are in order, don't overlap, and lie inside the

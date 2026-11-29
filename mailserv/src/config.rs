@@ -7,7 +7,7 @@ use clap::Parser;
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
-use crate::limit;
+use mx::limit;
 
 /// A small, secure SMTP server: accepts and verifies mail (SPF, DKIM,
 /// DMARC); supports STARTTLS, AUTH, and a closed relay policy.
@@ -256,7 +256,7 @@ pub(crate) struct FileConfig {
 /// address literal), so it can't be empty, carry whitespace or CR/LF into
 /// the wire, or defeat the forged-verdict stripper's authserv-id match.
 fn validate_domain(domain: String) -> Result<String> {
-    if domain.starts_with('[') || !crate::address::valid_helo(&domain) {
+    if domain.starts_with('[') || !mx::address::valid_helo(&domain) {
         anyhow::bail!("--domain {domain:?} is not a valid domain name");
     }
     Ok(domain)

@@ -18,9 +18,10 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
 use crate::config::Config;
-use crate::session::ListenerMode;
+use crate::privdrop;
 use crate::tls::{build_tls_acceptor, load_resolver_ca, tls_handshake};
-use crate::{auth, fsutil, limit, privdrop};
+use mx::{auth, fsutil, limit};
+use smtp::ListenerMode;
 use smtp::SmtpSession;
 
 /// How long past its `max-conn-duration-ms` deadline a connection task
@@ -929,10 +930,10 @@ mod tests {
     //! [`super::handle_connection`].
 
     use super::*;
-    use crate::session::*;
-    use crate::testutil::*;
     use crate::tls::tls_acceptor_from_pem;
-    use crate::{authority, delivery, spool};
+    use mx::session::*;
+    use mx::testutil::*;
+    use mx::{auth, authority, delivery, spool};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt as _, BufReader};

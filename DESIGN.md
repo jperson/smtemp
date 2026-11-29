@@ -43,7 +43,10 @@ Design goals, in order:
 ## 2. Workspace layout
 
 ```
-mailserv/     the binary (modules below)
+mailserv/     the server: startup, listeners, privilege drop, accept loop;
+              main.rs composes it from the crates below
+mx/           the receiving-server components: the built-in session policy,
+              spool, delivery, recipient authority, AUTH, limits
 smtp/         wire protocol: state machine, framing, DATA transparency
 spf/          RFC 7208 evaluation over an abstract resolver (SpfResolver)
 dmarc/        RFC 7489 records, policy discovery, alignment, policy
@@ -58,41 +61,54 @@ fuzz/         libFuzzer targets (a separate workspace; see fuzz/README.md)
 Dependencies only point downward:
 
 ```
-mailserv → smtp, spf, dkim, dmarc
+mailserv → mx, smtp, dns, dmarc, spf
+mx       → smtp, spf, dkim, dmarc, mailparse, dns
 spf      → dns
 dkim     → mailparse, dns
 dmarc    → spf      (the SpfResolver trait only)
 ```
 
 The `smtp` crate depends on nothing but `anyhow`, `tokio` and `base64`, so
-it can't see policy internals.
+it can't see policy internals. `mx` knows nothing about the server: no
+configuration file, listeners or privileges.
 
 Inside `mailserv`:
 
 ```
-main.rs        the binary: arguments and logging, then mailserv::serve
-lib.rs         the library: every module below; serve() (config::load, then
-               server::run) and hash_password(). address and headers are
-               public, pure functions over untrusted bytes (fuzzed)
+main.rs        the composition: load the config, Startup::prepare (privileged),
+               drop_privileges, open the spool, sink and authority, start the
+               drain, then Server::run with a closure returning each session
+lib.rs         the library: load_config, Startup, Server, the compose helpers,
+               hash_password()
 config.rs      CLI flags, the TOML file, their merge (resolve_config), startup checks
-server.rs      startup in phases (prepare_privileged, drop_privileges,
-               open_authority, open_storage, spawn_drain, Services::build),
-               accept_loop, graceful_shutdown, handle_connection (drives one
-               session over TCP/TLS)
+server.rs      Startup (TLS, resolver CA, credentials, binding) and Server
+               (accept_loop, connection limits, signals, graceful_shutdown,
+               handle_connection: drives one session over TCP/TLS). Generic
+               over the session type; builds no session and opens no store
+compose.rs     the stock wiring: Stores, mx_session_config, authority_from_config
+tls.rs         certificates, resolver CA, handshakes
+privdrop.rs, hashpw.rs   privileges, `hash-password`
+```
+
+Inside `mx`:
+
+```
 session.rs     UserSession: the SmtpSession policy (HELO, AUTH, MAIL, RCPT, DATA);
-               Transaction: one message's envelope, verdicts and data
+               SessionConfig: its settings; Transaction: one message's
+               envelope, verdicts and data
 session/message.rs   end of data: header checks, DKIM, DMARC, spool, fast path
 address.rs     envelope syntax: paths, ESMTP parameters, HELO, local-part rules
 headers.rs     raw header checks: the single From:, its authors, bare CRs
-tls.rs         certificates, resolver CA, handshakes
 verdict.rs     DKIM/DMARC summaries recorded with each message
 quota.rs       storage limits: mailbox quota, free-disk floor
 auth.rs        credentials (argon2id), reload, sender grants
-authority.rs   recipient authority (file-backed, hot-reloaded)
+authority.rs   recipient authority (RecipientResolver; file-backed, hot-reloaded)
 spool.rs       durable queue (SpoolWriter, SpoolQueue, DiskSpool)
-delivery.rs    trace headers, DeliverySink, MaildirSink, the drain
+delivery.rs    trace headers, DeliverySink, MaildirSink, the drain (spawn_drain)
 limit.rs       per-IP connection, DNS and AUTH-failure limits
-privdrop.rs, fsutil.rs, hashpw.rs   privileges, file modes, `hash-password`
+fsutil.rs      file modes, owned directories
+testutil.rs    test helpers (mock resolvers, in-memory stores), also for
+               mailserv's tests through the `test-util` feature
 ```
 
 ---
@@ -136,6 +152,17 @@ The verdict binds the state machine:
 driver, so it survives the STARTTLS pause. `run()` is generic over the
 stream, so the same loop serves TCP, TLS and in-memory test duplexes. A
 small `TestSession` drives the whole state machine with no policy at all.
+
+The server never builds a session itself. `Server::run` takes a closure,
+`Fn(smtp::Connection) -> S` for any `S: SmtpSession`, and calls it in each
+connection's task once the connection limits have admitted it. The
+`Connection` carries the peer, the listener mode, whether STARTTLS can be
+offered, the deadline and the shutdown signal. The stock `main` returns
+`mx::UserSession::new(connection, cfg)`; a custom server can return its own
+session type, or one that wraps `UserSession`, and can swap the spool, sink
+or authority in the `SessionConfig` it builds. `SmtpSession::closed` is
+called when the protocol loop ends (`UserSession` writes the session record
+there).
 
 ---
 

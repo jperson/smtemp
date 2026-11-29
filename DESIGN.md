@@ -48,7 +48,7 @@ smtp/         wire protocol: state machine, framing, DATA transparency
 spf/          RFC 7208 evaluation over an abstract resolver (SpfResolver)
 dmarc/        RFC 7489 records, policy discovery, alignment, policy
 dkim/         RFC 6376/8463 verification (RSA, Ed25519)
-mailparse/    RFC 5322/2045 headers: raw byte view + typed (pest) view
+mailparse/    RFC 5322/2045 headers: raw byte view; typed (pest) view behind `typed`
 dns/          DNS wire codec, pipelined DNS-over-TLS client, TTL cache
 dnsq/         DNS query CLI
 smtp-client/  demo SMTP client
@@ -70,12 +70,15 @@ it can't see policy internals.
 Inside `mailserv`:
 
 ```
-main.rs        entry point: arguments, logging, then config::load and server::run
-lib.rs         the library part: address and headers, pure functions over
-               untrusted bytes (so they can be fuzzed)
+main.rs        the binary: arguments and logging, then mailserv::serve
+lib.rs         the library: every module below; serve() (config::load, then
+               server::run) and hash_password(). address and headers are
+               public, pure functions over untrusted bytes (fuzzed)
 config.rs      CLI flags, the TOML file, their merge (resolve_config), startup checks
-server.rs      startup, listeners, privilege drop, accept loop, limits, signals,
-               handle_connection (drives one session over TCP/TLS)
+server.rs      startup in phases (prepare_privileged, drop_privileges,
+               open_authority, open_storage, spawn_drain, Services::build),
+               accept_loop, graceful_shutdown, handle_connection (drives one
+               session over TCP/TLS)
 session.rs     UserSession: the SmtpSession policy (HELO, AUTH, MAIL, RCPT, DATA);
                Transaction: one message's envelope, verdicts and data
 session/message.rs   end of data: header checks, DKIM, DMARC, spool, fast path
@@ -707,8 +710,10 @@ There are two views of a message:
 
 **Invariant:** untrusted mail is parsed only through the raw view. In the
 server, DKIM takes `&RawMessage`, and the From-domain and bare-CR scans
-work on bytes. Nothing in the server calls the typed parser. The depth
-bound only protects library callers that use it.
+work on bytes. The typed view is behind the `mailparse` cargo feature
+`typed`, off by default, so the server isn't even built with it; tests and
+the `headers` fuzz target enable it. The depth bound only protects callers
+that use it.
 
 **One scanner.** Every check that looks at headers uses the same raw
 scanner (`find_separator` for where headers end, `extract_raw_headers`

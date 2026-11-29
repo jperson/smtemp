@@ -537,10 +537,10 @@ S3 (DNS codec) and B2 (state machine), and diff the session transcripts in
 
 ---
 
-## 11. Progress (2026-11-29, uncommitted working tree on `53be105`)
+## 11. Progress (2026-11-29)
 
-Phases 0–2 are done. The suite passes (383 tests: the original 382 plus
-one new; 1 ignored). Clippy, rustfmt and rustdoc (`-D warnings`) are
+Phases 0–3 are done. The suite passes (384 tests: the original 382, one
+spool test and one DNS header test; 1 ignored). Clippy, rustfmt and rustdoc (`-D warnings`) are
 clean, and the fuzz workspace builds.
 
 | Item | Status |
@@ -566,4 +566,12 @@ clean, and the fuzz workspace builds.
 | A2 reply kinds | **Partly**: the two mislabelled `454` replies fixed; `Control::reject`/`tempfail` debug-assert the reply class (5xx/4xx), so tests and CI fuzzing catch mismatches; repeated literals made consts. The typed `Reply` is deferred to Phase 4 (B2) |
 | S2 `UserSession` | **Partly**: 13 cloned config fields replaced by one `cfg` borrow. `AuthState` grouping and passing `mode` to `new()` not done |
 | W5, flake.nix, D5, D6 | Not done |
-| Phase 3 (B5, S1, S3, S4, S5, S7), Phase 4 | Not started |
+| W5 `mailparse/test/` | Done: fixture moved to `mailparse/tests/fixtures/` |
+| S4 `dkim` layout | Done: `signature`, `canon`, `key`, `verify` modules, tests in `src/tests/`; public API unchanged (29 items) |
+| S3 `dns` split | Done: `single` (one-shot queries), `cache`, `stats`, `pipeline`, `client`, tests in `src/tests.rs`; public API unchanged |
+| S3 `deku` | Done: hand-written 12-byte header codec (`DnsHeader::from_wire`/`to_wire`), checked equal to deku on all 65,536 flag combinations before deku was removed; `deku` and `bitvec` gone from the lockfile; 60 s fuzz run of `dns_message` clean (8.2M inputs) |
+| B5 lib/bin | Done: every module in the library; `main.rs` is parsing and logging, calling `mailserv::serve` / `mailserv::hash_password` |
+| S1 `server::run` | Done: 40 lines over `prepare_privileged`, `drop_privileges`, `open_authority`, `open_storage`, `spawn_drain`, `Services::build`, `accept_loop`, `graceful_shutdown`. Blocks moved verbatim (all 52 string literals unchanged), startup order unchanged; checked by running the binary (SMTP exchange, SIGHUP, SIGTERM) |
+| S5 `mailparse` typed view | Done: behind the `typed` feature (off by default); `pest`/`pest_derive` no longer in the server's build. CI's doc job uses `--all-features` |
+| S7 test layout | Done: the 8 inline test modules over 300 lines moved to `<module>/tests.rs` |
+| Phase 4 (B1–B4, B6, A2's `Reply`) | Not started |

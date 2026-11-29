@@ -392,7 +392,7 @@ drill), see DEPLOYMENT.md Phase F.
 | `spf` | RFC 7208 evaluation over an abstract resolver |
 | `dmarc` | RFC 7489 records, policy discovery, alignment |
 | `dkim` | RFC 6376/8463 verification (RSA, Ed25519) |
-| `mailparse` | RFC 5322/2045 headers: raw byte view and typed view |
+| `mailparse` | RFC 5322/2045 headers: raw byte view, and a typed view behind the `typed` feature |
 | `dns` | DNS wire codec and pipelined DNS-over-TLS client |
 | `dnsq` | DNS query CLI |
 | `smtp-client` | Demo SMTP client |

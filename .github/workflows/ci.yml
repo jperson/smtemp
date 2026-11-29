@@ -46,7 +46,7 @@ jobs:
       - name: rustdoc, warnings are errors
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --all-features
 
   test:
     runs-on: ubuntu-latest

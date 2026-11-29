@@ -6,10 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-jiff.workspace = true
-pest.workspace = true
-pest_derive.workspace = true
+jiff = { workspace = true, optional = true }
+pest = { workspace = true, optional = true }
+pest_derive = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[features]
+# The typed header view (`parse_message`, `parse_headers`): the pest
+# grammar. The server uses only the raw view, so it is off by default.
+typed = ["dep:jiff", "dep:pest", "dep:pest_derive"]
 
 [lints]
 workspace = true

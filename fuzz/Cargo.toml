@@ -14,7 +14,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 tokio = { version = "1.39.2", features = ["rt", "io-util", "time", "macros"] }
 smtp = { path = "../smtp" }
-mailparse = { path = "../mailparse" }
+mailparse = { path = "../mailparse", features = ["typed"] }
 dkim = { path = "../dkim" }
 spf = { path = "../spf" }
 dmarc = { path = "../dmarc" }

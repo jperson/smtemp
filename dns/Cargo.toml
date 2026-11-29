@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-deku = "0.17.0"
 ipnet.workspace = true
 rand = "0.8.5"
 rcgen = { workspace = true, optional = true }

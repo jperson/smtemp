@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+domain.workspace = true
 serde.workspace = true
 spf.workspace = true
 thiserror.workspace = true

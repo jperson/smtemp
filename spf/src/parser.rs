@@ -495,7 +495,9 @@ fn expand_macro_string(subs: &SpfMacroSubs, s: &String) -> Result<String> {
     if s.matches("%{").count() > s.matches('}').count() {
         return Err(anyhow!("unterminated macro"));
     }
-    while out.len() > 253 {
+    // RFC 7208 (domain-spec): drop labels from the left until the expansion fits
+    // a DNS name (253 octets in text form).
+    while out.len() > dns::proto::MAX_NAME_OCTETS {
         match out.split_once('.') {
             Some((_, rest)) => out = rest.to_string(),
             None => break,

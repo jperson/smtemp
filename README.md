@@ -314,7 +314,7 @@ RUST_LOG=info mailserv --config /etc/mailserv/mailserv.toml | jq   # or | bunyan
 ```sh
 cargo test --workspace          # the full suite; 1 test is ignored
 cargo test -p dkim -- --ignored # the ignored one: fetches a real DKIM key over DoT
-cargo test -p spf               # one crate: smtp, spf, dkim, dmarc, mailparse, dns, mailserv
+cargo test -p spf               # one crate: smtp, spf, dkim, dmarc, mailparse, dns, domain, mx, mailserv
 ```
 
 The suite has four layers (DESIGN.md §12):
@@ -396,12 +396,21 @@ drill), see DEPLOYMENT.md Phase F.
 
 | Crate | Purpose |
 |---|---|
-| `mailserv` | The binary: policy (`UserSession`), authority, spool, delivery, limits, privilege drop |
+| `mailserv` | The server: startup, listeners, TLS, privilege drop, the accept loop and connection driver. `main.rs` composes it from the crates below |
+| `mx` | The receiving components: the session policy (`UserSession`), spool, delivery sinks and the drain, recipient authority, AUTH, limits |
 | `smtp` | Wire protocol: state machine, framing, DATA transparency |
 | `spf` | RFC 7208 evaluation over an abstract resolver |
 | `dmarc` | RFC 7489 records, policy discovery, alignment |
 | `dkim` | RFC 6376/8463 verification (RSA, Ed25519) |
-| `mailparse` | RFC 5322/2045 headers: raw byte view, and a typed view behind the `typed` feature |
+| `mailparse` | RFC 5322/2045/2047 headers: raw byte view, mailbox-lists, encoded-words, and a typed view behind the `typed` feature |
 | `dns` | DNS wire codec and pipelined DNS-over-TLS client |
+| `domain` | Domain names: the DNS wire limits and the one hostname rule every comparison uses |
 | `dnsq` | DNS query CLI |
 | `smtp-client` | Demo SMTP client |
+
+**Customizing.** The server is assembled in `mailserv/src/main.rs`: it
+opens the spool, delivery sink and recipient authority, then calls
+`Server::run` with a closure that returns the session for each
+connection. A different sink (for example one per domain, through
+`mx::RoutingSink`), store or session policy is a change to `main.rs`, not
+to the server; see DESIGN.md §3.

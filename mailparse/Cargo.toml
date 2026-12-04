@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+domain.workspace = true
 jiff = { workspace = true, optional = true }
 pest = { workspace = true, optional = true }
 pest_derive = { workspace = true, optional = true }

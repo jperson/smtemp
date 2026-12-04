@@ -14,6 +14,8 @@
 
 pub mod psl;
 
+use domain::normalize_domain;
+
 use spf::{Lookup, SpfResolver};
 use thiserror::Error;
 
@@ -31,6 +33,14 @@ pub enum DmarcError {
     /// timeouts).
     #[error("transient DNS failure")]
     Temp,
+    /// The From domain given to [`fetch_policy`] is not a hostname
+    /// ([`domain::normalize_domain`] refuses it), so there is nothing to
+    /// look up. Discovery fails rather than reporting "no policy": a name
+    /// that can't be checked must not pass as one without a policy. (A
+    /// caller that reads the From domain with `mailparse` never gets here:
+    /// it applies the same rule and refuses such an address first.)
+    #[error("From domain is not a hostname")]
+    InvalidDomain,
 }
 
 /// The `p=` (and `sp=`) policy. Serialized under its tag value (`none`,
@@ -148,17 +158,22 @@ impl DmarcRecord {
     /// published for `record_domain`: `sp=` (if set) for subdomains of
     /// `record_domain`, `p=` otherwise.
     ///
-    /// Both names are normalized as [`policy_candidates`] normalizes the
-    /// From domain before the walk that found the record (trimmed, every
-    /// trailing dot removed, lowercased), so the two can never disagree
-    /// about whether the record was inherited: `sub.example.com.` is a
-    /// subdomain of `example.com` like `sub.example.com`.
+    /// Both names are read with [`domain::normalize_domain`], as
+    /// [`policy_candidates`] reads the From domain before the walk that
+    /// found the record, so the two can never disagree about whether the
+    /// record was inherited: `sub.example.com.` is a subdomain of
+    /// `example.com` like `sub.example.com`. A name that isn't a hostname
+    /// is no one's subdomain (`p=` applies).
     pub fn policy_for(&self, record_domain: &str, domain: &str) -> DmarcPolicy {
-        let (record_domain, domain) = (normalize_domain(record_domain), normalize_domain(domain));
-        let is_subdomain = domain != record_domain
-            && domain
-                .strip_suffix(record_domain.as_str())
-                .is_some_and(|rest| rest.ends_with('.'));
+        let is_subdomain = match (normalize_domain(record_domain), normalize_domain(domain)) {
+            (Some(record_domain), Some(domain)) => {
+                domain != record_domain
+                    && domain
+                        .strip_suffix(record_domain.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            }
+            _ => false,
+        };
         match (is_subdomain, self.subdomain_policy) {
             (true, Some(sp)) => sp,
             _ => self.policy,
@@ -190,17 +205,19 @@ fn parse_policy(value: &str) -> Result<DmarcPolicy, DmarcError> {
 pub fn aligned_relaxed(a: &str, b: &str) -> bool {
     match (psl::organizational_domain(a), psl::organizational_domain(b)) {
         (Some(a), Some(b)) => a == b,
-        _ => aligned_strict(
-            a.trim().trim_end_matches('.'),
-            b.trim().trim_end_matches('.'),
-        ),
+        _ => aligned_strict(a, b),
     }
 }
 
-/// Strict alignment: returns whether domains `a` and `b` match exactly
-/// (trimmed, case-insensitive).
+/// Strict alignment: returns whether domains `a` and `b` are the same
+/// name, in the canonical form of [`domain::normalize_domain`] (so case
+/// and one trailing dot don't matter). A name that isn't a hostname
+/// aligns only with itself (trimmed, case-insensitive).
 pub fn aligned_strict(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
+    match (normalize_domain(a), normalize_domain(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
 }
 
 /// The outcome of alignment evaluation for one message.
@@ -334,20 +351,17 @@ impl FoundPolicy {
 /// message into dozens of queries.
 pub const MAX_POLICY_QUERIES: usize = 8;
 
-/// Returns `domain` as policy discovery compares it: trimmed, every
-/// trailing dot removed, lowercased.
-fn normalize_domain(domain: &str) -> String {
-    domain.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// Returns the names [`fetch_policy`] queries for `from_domain` (trimmed,
-/// lowercased, trailing dot removed), in order: the domain itself, then
-/// its ancestors down to two labels. A domain with more labels than the
+/// Returns the names [`fetch_policy`] queries for `from_domain` (in the
+/// canonical form of [`domain::normalize_domain`]), in order: the domain
+/// itself, then its ancestors down to two labels. Empty when
+/// `from_domain` isn't a hostname. A domain with more labels than the
 /// bound skips straight from the full name to its 7-label suffix (as
 /// DMARCbis's tree walk does), so at most [`MAX_POLICY_QUERIES`] names are
 /// returned.
 pub fn policy_candidates(from_domain: &str) -> Vec<String> {
-    let domain = normalize_domain(from_domain);
+    let Some(domain) = normalize_domain(from_domain) else {
+        return Vec::new();
+    };
     let labels: Vec<&str> = domain.split('.').collect();
     let mut names = vec![domain.clone()];
     let first_ancestor = if labels.len() > MAX_POLICY_QUERIES {
@@ -381,12 +395,17 @@ pub fn policy_candidates(from_domain: &str) -> Vec<String> {
 /// [`DmarcError::Temp`], because skipping that name could skip the policy
 /// that applies, and the caller must defer the message, not deliver it.
 /// [`DmarcError::MultipleRecords`] ends discovery (RFC 7489 §6.6.3: DMARC
-/// is then not applied).
+/// is then not applied). [`DmarcError::InvalidDomain`] when `from_domain`
+/// isn't a hostname.
 pub async fn fetch_policy<R: SpfResolver + Sync>(
     resolver: &R,
     from_domain: &str,
 ) -> Result<Option<FoundPolicy>, DmarcError> {
-    for domain in policy_candidates(from_domain) {
+    let candidates = policy_candidates(from_domain);
+    if candidates.is_empty() {
+        return Err(DmarcError::InvalidDomain);
+    }
+    for domain in candidates {
         if let Some(record) = fetch_one(resolver, &format!("_dmarc.{domain}")).await? {
             return Ok(Some(FoundPolicy { record, domain }));
         }
@@ -580,11 +599,11 @@ mod tests {
             DmarcPolicy::None
         );
         // Spelled the way the ancestor walk normalizes them away
-        // (AUDIT_20261126 R4): trailing dots and case change nothing.
+        // (AUDIT_20261126 R4): one trailing dot and case change nothing.
         for sub in [
             "mail.example.org.",
-            "mail.example.org..",
             "MAIL.Example.ORG",
+            " mail.example.org ",
         ] {
             assert_eq!(
                 r.policy_for("example.org", sub),
@@ -592,8 +611,33 @@ mod tests {
                 "{sub}"
             );
         }
-        for own in ["example.org.", "Example.ORG..", " example.org "] {
+        for own in ["example.org.", "Example.ORG", " example.org "] {
             assert_eq!(r.policy_for("example.org", own), DmarcPolicy::None, "{own}");
+        }
+        // A second trailing dot is an empty label: not a hostname, so the
+        // walk has no names for it (discovery fails, see
+        // `invalid_from_domains_fail_discovery`) and it is no one's
+        // subdomain here. The walk and the choice agree.
+        assert!(policy_candidates("mail.example.org..").is_empty());
+        assert_eq!(
+            r.policy_for("example.org", "mail.example.org.."),
+            DmarcPolicy::None
+        );
+    }
+
+    /// A From domain that isn't a hostname fails discovery instead of
+    /// counting as "no policy".
+    #[tokio::test]
+    async fn invalid_from_domains_fail_discovery() {
+        let resolver = MockResolver::default();
+        for bad in ["", "example.org..", "a..b.example", "exa mple.org"] {
+            assert!(
+                matches!(
+                    fetch_policy(&resolver, bad).await,
+                    Err(DmarcError::InvalidDomain)
+                ),
+                "{bad:?}"
+            );
         }
     }
 

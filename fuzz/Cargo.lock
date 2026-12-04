@@ -290,6 +290,7 @@ dependencies = [
 name = "dmarc"
 version = "0.1.0"
 dependencies = [
+ "domain",
  "serde",
  "spf",
  "thiserror",
@@ -300,6 +301,7 @@ name = "dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "domain",
  "ipnet",
  "rand 0.8.8",
  "rustls-pki-types",
@@ -308,6 +310,10 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots 0.26.11",
 ]
+
+[[package]]
+name = "domain"
+version = "0.1.0"
 
 [[package]]
 name = "dunce"
@@ -567,6 +573,7 @@ name = "mailparse"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "domain",
  "jiff",
  "pest",
  "pest_derive",
@@ -599,6 +606,7 @@ dependencies = [
  "dkim",
  "dmarc",
  "dns",
+ "domain",
  "jiff",
  "libc",
  "mailparse",

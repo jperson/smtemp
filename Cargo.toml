@@ -12,6 +12,7 @@ members = [
     "dmarc",
     "dkim",
     "mailparse",
+    "domain",
 ]
 exclude = ["fuzz"]
 
@@ -29,6 +30,7 @@ publish = false
 dkim = { path = "dkim" }
 dmarc = { path = "dmarc" }
 dns = { path = "dns" }
+domain = { path = "domain" }
 mailparse = { path = "mailparse" }
 mx = { path = "mx" }
 smtp = { path = "smtp" }

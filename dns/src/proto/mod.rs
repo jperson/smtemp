@@ -622,70 +622,10 @@ impl Label {
     }
 }
 
-/// The longest label: 63 octets (RFC 1035 §2.3.4). The two top bits of
-/// the length octet are reserved for compression pointers (`0xC0`) and
-/// extended label types (`0x40`).
-pub const MAX_LABEL_OCTETS: usize = 63;
-
-/// The longest name in text form, without a trailing dot: 253 octets,
-/// which is 255 on the wire (a length octet per label plus the root
-/// terminator; RFC 1035 §2.3.4).
-pub const MAX_NAME_OCTETS: usize = 253;
-
-/// A name that can't be sent as a DNS query: an empty label (`a..b`,
-/// `.a`), a label over [`MAX_LABEL_OCTETS`], or a name over
-/// [`MAX_NAME_OCTETS`]. RFC 7208 §4.3 treats such a name like one that
-/// does not exist, which is how SPF handles this error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidName {
-    /// The offending name.
-    pub name: String,
-    /// What is wrong with it.
-    pub reason: &'static str,
-}
-
-impl std::fmt::Display for InvalidName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Bounded: the name may be attacker-supplied and arbitrarily long.
-        let shown: String = self.name.chars().take(80).collect();
-        let more = if self.name.chars().count() > 80 {
-            "..."
-        } else {
-            ""
-        };
-        write!(f, "invalid DNS name {shown:?}{more}: {}", self.reason)
-    }
-}
-
-impl std::error::Error for InvalidName {}
-
-/// Check that `name` (text form, no trailing dot) has a valid wire
-/// encoding. The empty string is the root name and is valid.
-///
-/// # Errors
-///
-/// [`InvalidName`] describing the first problem found.
-pub fn check_name(name: &str) -> Result<(), InvalidName> {
-    let invalid = |reason| InvalidName {
-        name: name.to_string(),
-        reason,
-    };
-    if name.is_empty() {
-        return Ok(());
-    }
-    if name.len() > MAX_NAME_OCTETS {
-        return Err(invalid("name longer than 253 octets"));
-    }
-    for label in name.split('.') {
-        if label.is_empty() {
-            return Err(invalid("empty label"));
-        }
-        if label.len() > MAX_LABEL_OCTETS {
-            return Err(invalid("label longer than 63 octets"));
-        }
-    }
-    Ok(())
-}
+// The wire limits and the name check are shared with every crate that
+// handles domain names (the `domain` crate); re-exported here, where the
+// encoder enforces them.
+pub use domain::{InvalidName, MAX_LABEL_OCTETS, MAX_NAME_OCTETS, check_name};
 
 /// Normalize a name for querying: trim surrounding whitespace, drop one
 /// trailing dot (`example.com.` is the same name as `example.com`), then

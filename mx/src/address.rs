@@ -132,9 +132,11 @@ fn valid_local_part(local: &str) -> bool {
 /// RFC 5321 §4.1.1.1: the argument is a `Domain` or an `address-literal`.
 /// It is copied into the delivered `Received:` header, so anything else —
 /// above all a bare CR or another control character, which could inject
-/// a header — is refused before it is stored. The domain form is deliberately
-/// a little liberal (underscores, a trailing dot, single-label names such
-/// as `localhost`) because misconfigured but legitimate senders use them.
+/// a header — is refused before it is stored. The domain form is the
+/// shared hostname rule ([`domain::normalize_domain`]), which is
+/// deliberately a little liberal (underscores, a trailing dot,
+/// single-label names such as `localhost`) because misconfigured but
+/// legitimate senders use them; whitespace is refused here, not trimmed.
 pub fn valid_helo(h: &str) -> bool {
     if h.is_empty() || h.len() > 255 {
         return false;
@@ -147,14 +149,7 @@ pub fn valid_helo(h: &str) -> bool {
         };
         return !inner.is_empty() && inner.bytes().all(|b| matches!(b, 33..=90 | 94..=126));
     }
-    let name = h.strip_suffix('.').unwrap_or(h);
-    !name.is_empty()
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+    !h.bytes().any(|b| b.is_ascii_whitespace()) && domain::normalize_domain(h).is_some()
 }
 
 /// Is byte `b` in the mailbox-safe set: RFC 5321 `atext` plus `.`,
@@ -320,6 +315,9 @@ mod tests {
             "evil.example\nX-Injected: yes",
             "evil.example\x00",
             "two words",
+            " mail.example.org",
+            "mail.example.org\t",
+            "mail.example.org..",
             "a..b",
             ".",
             "[]",

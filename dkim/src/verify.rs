@@ -254,7 +254,7 @@ pub const MAX_SIGNATURES: usize = 5;
 
 /// The longest `d=` or `s=` a signature may have: a DNS name's 253
 /// octets in text form (RFC 1035 §2.3.4).
-pub const MAX_DNS_NAME_LEN: usize = 253;
+pub const MAX_DNS_NAME_LEN: usize = dns::proto::MAX_NAME_OCTETS;
 
 /// The longest `i=` a signature may have: a 64-octet local-part, `@`,
 /// and a DNS name (RFC 5321 §4.5.3.1).

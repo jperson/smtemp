@@ -1,0 +1,13 @@
+[package]
+name = "domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# No dependencies: every crate that handles a domain name uses this one,
+# the header parser included.
+[dependencies]
+
+[lints]
+workspace = true

@@ -54,6 +54,8 @@ dkim/         RFC 6376/8463 verification (RSA, Ed25519)
 mailparse/    RFC 5322/2045/2047 headers: raw byte view, mailbox-lists, encoded-words;
               typed (pest) view behind `typed`
 dns/          DNS wire codec, pipelined DNS-over-TLS client, TTL cache
+domain/       domain names: the wire limits (check_name) and the one hostname
+              rule every comparison uses (normalize_domain); no dependencies
 dnsq/         DNS query CLI
 smtp-client/  demo SMTP client
 fuzz/         libFuzzer targets (a separate workspace; see fuzz/README.md)
@@ -62,12 +64,25 @@ fuzz/         libFuzzer targets (a separate workspace; see fuzz/README.md)
 Dependencies only point downward:
 
 ```
-mailserv → mx, smtp, dns, dmarc, spf
-mx       → smtp, spf, dkim, dmarc, mailparse, dns
-spf      → dns
-dkim     → mailparse, dns
-dmarc    → spf      (the SpfResolver trait only)
+mailserv  → mx, smtp, dns, dmarc, spf
+mx        → smtp, spf, dkim, dmarc, mailparse, dns, domain
+spf       → dns
+dkim      → mailparse, dns
+dmarc     → spf (the SpfResolver trait only), domain
+dns       → domain
+mailparse → domain
 ```
+
+**One hostname rule.** Whether a string is a domain, and when two are the
+same, is decided in one place: `domain::normalize_domain` (whitespace
+trimmed, one trailing dot removed, letters, digits, `-`, `_`, the DNS
+length limits, lowercased). The `From:` address parser, DMARC discovery
+and alignment, the Public Suffix List, sender grants and HELO all use it,
+so no two checks can disagree about a name (AUDIT_20261126 R4 was such a
+disagreement). A second trailing dot is an empty label, so `example.org..`
+is not a domain: it can only equal itself. `dns::proto::normalize_name`
+is the different question of whether a name can be queried (any octets,
+case kept); it shares the wire limits (`domain::check_name`).
 
 The `smtp` crate depends on nothing but `anyhow`, `tokio` and `base64`, so
 it can't see policy internals. `mx` knows nothing about the server: no
@@ -904,4 +919,4 @@ server's checks use; they are not part of the typed view.
 
 | Gap | Impact | Plan |
 |---|---|---|
-| The typed `mailparse` view: no RFC 2047 decoding; `Content-Disposition` is recognised but not extracted; `Received:` with comments falls back to raw; more than 64 unclosed `(` in a header block is refused | Affects only library and future UI use, not the server | §6 |
+| The typed `mailparse` view: no RFC 2047 decoding of its fields (`decode_encoded_words` exists, for the raw view); `Content-Disposition` is recognised but not extracted; `Received:` with comments falls back to raw; more than 64 unclosed `(` in a header block is refused | Affects only library and future UI use, not the server | §6 |

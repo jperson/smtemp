@@ -567,7 +567,7 @@ impl SenderGrants {
                         "--auth-senders grant {item:?} for {user:?} must be an address or @domain"
                     );
                 };
-                let Some(domain) = normalize_domain(domain) else {
+                let Some(domain) = domain::normalize_domain(domain) else {
                     bail!("--auth-senders grant {item:?} for {user:?} has an invalid domain");
                 };
                 if local.is_empty() {
@@ -598,7 +598,7 @@ impl SenderGrants {
         let Some(grant) = self.by_user.get(user) else {
             return false;
         };
-        let Some(domain) = normalize_domain(domain) else {
+        let Some(domain) = domain::normalize_domain(domain) else {
             return false;
         };
         if local.is_empty() {
@@ -609,27 +609,9 @@ impl SenderGrants {
 }
 
 /// Returns `local@domain` with `local` ASCII-lowercased. `domain` must
-/// already be normalized (see [`normalize_domain`]).
+/// already be normalized ([`domain::normalize_domain`]).
 fn normalize(local: &str, domain: &str) -> String {
     format!("{}@{domain}", local.to_ascii_lowercase())
-}
-
-/// Normalize `domain` for comparison.
-///
-/// Returns it trimmed, lowercased and without a trailing dot, or `None`
-/// unless it looks like a hostname (non-empty labels of ASCII letters,
-/// digits, `-` and `_`).
-fn normalize_domain(domain: &str) -> Option<String> {
-    let d = domain.trim();
-    let d = d.strip_suffix('.').unwrap_or(d);
-    let plausible = !d.is_empty()
-        && d.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
-    plausible.then(|| d.to_ascii_lowercase())
 }
 
 /// Split an envelope path address `addr` (`local@domain`, brackets
@@ -716,6 +698,7 @@ mod tests {
             "alice=alice@",
             "alice=a@bad domain",
             "alice=a@ex..ample",
+            "alice=a@example.org..",
             "alice=a@example.org,alice=@example.net",
         ] {
             assert!(
@@ -723,6 +706,9 @@ mod tests {
                 "{bad:?} should be refused"
             );
         }
+        // A domain longer than a DNS name can be (the shared hostname rule).
+        let long = format!("alice=@{}.example", "a.".repeat(130));
+        assert!(AuthConfig::from_credentials(&creds, Some(&long)).is_err());
         // A grant for a login that can't authenticate is a typo.
         assert!(AuthConfig::from_credentials(&creds, Some("alcie=@example.org")).is_err());
     }

@@ -16,13 +16,6 @@ use crate::trim_fws;
 /// hundreds of thousands, each one kept, checked and logged by the caller.
 pub const MAX_MAILBOXES: usize = 100;
 
-/// The longest domain [`mailbox_list`] accepts: a DNS name's 253 octets
-/// in text form (RFC 1035 §2.3.4), the bound DMARC and DKIM put on theirs.
-const MAX_DOMAIN_LEN: usize = 253;
-
-/// The longest domain label (RFC 1035 §2.3.4).
-const MAX_LABEL_LEN: usize = 63;
-
 /// The longest local-part [`mailbox_list`] accepts. RFC 5321 §4.5.3.1.1
 /// sets 64 octets for the envelope; this is looser, since a header
 /// address is only displayed, but bounded, since callers log and check
@@ -48,9 +41,11 @@ const MAX_LOCAL_PART_LEN: usize = 256;
 ///   `("\"xxxxx\"", "example.org")`. A quoted local-part therefore never
 ///   equals a real one, which keeps a check against a list of allowed
 ///   addresses fail-closed.
-/// - A domain must be a plausible DNS name: letters, digits, `-`, `_`
-///   and `.`, no empty label, labels of at most 63 octets and the whole
-///   at most 253. A longer name has no DNS wire form, so no lookup could
+/// - A domain must be a hostname as [`domain::normalize_domain`] reads
+///   it, the definition DMARC, the Public Suffix List and the sender
+///   grants share: letters, digits, `-`, `_` and `.`, no empty label,
+///   labels of at most 63 octets and the whole at most 253, one trailing
+///   dot allowed. A longer name has no DNS wire form, so no lookup could
 ///   ever be made for it.
 /// - The address inside `<...>` is taken (after an obsolete route,
 ///   `<@a,@b:addr>`), and nothing may follow the `>`.
@@ -137,8 +132,8 @@ pub fn mailbox_list(value: &[u8]) -> Option<Vec<(String, String)>> {
 /// quoted strings blanked, as [`mailbox_list`] leaves it): the addr-spec
 /// inside `<...>` when present, otherwise the whole mailbox. Returns
 /// `None` unless the local-part is non-empty and at most
-/// [`MAX_LOCAL_PART_LEN`] octets, and the domain is plausible and within a
-/// DNS name's length. The domain is lowercased.
+/// [`MAX_LOCAL_PART_LEN`] octets, and the domain is a hostname
+/// ([`domain::normalize_domain`], which also lowercases it).
 fn mailbox_address(mailbox: &[u8]) -> Option<(String, String)> {
     let addr = match mailbox.iter().position(|&b| b == b'<') {
         Some(open) => {
@@ -165,30 +160,17 @@ fn mailbox_address(mailbox: &[u8]) -> Option<(String, String)> {
     if local.len() > MAX_LOCAL_PART_LEN {
         return None;
     }
-    let domain = trim_fws(&addr[at + 1..]);
-    // Strip a trailing dot (fully-qualified form).
-    let domain = domain.strip_suffix(b".").unwrap_or(domain);
-    // A DNS name's length bounds (RFC 1035 §2.3.4): a longer name has no
-    // wire form, so no DNS lookup could ever be made for it (and a caller
-    // would carry it whole into its logs and records). An empty label
-    // (`a..b`, or a second trailing dot) is not a domain either (RFC 1035
-    // §2.3.1), and a DMARC walk would trim it while a policy choice saw
-    // it (AUDIT_20261126 R4).
-    if domain.is_empty()
-        || domain.len() > MAX_DOMAIN_LEN
-        || domain
-            .split(|&b| b == b'.')
-            .any(|l| l.is_empty() || l.len() > MAX_LABEL_LEN)
-        || !domain
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(local).into_owned(),
-        String::from_utf8_lossy(domain).to_ascii_lowercase(),
-    ))
+    // The shared hostname rule: a name over a DNS name's length bounds
+    // (RFC 1035 §2.3.4) has no wire form, so no DNS lookup could ever be
+    // made for it (and a caller would carry it whole into its logs and
+    // records); an empty label (`a..b`, or a second trailing dot) is not a
+    // domain either (RFC 1035 §2.3.1). DMARC reads the domain with the
+    // same rule, so the two can't disagree about it (AUDIT_20261126 R4).
+    // Non-UTF-8 bytes are not hostname characters anyway.
+    let domain = std::str::from_utf8(trim_fws(&addr[at + 1..]))
+        .ok()
+        .and_then(domain::normalize_domain)?;
+    Some((String::from_utf8_lossy(local).into_owned(), domain))
 }
 
 #[cfg(test)]
@@ -277,9 +259,9 @@ mod tests {
     /// name characters.
     #[test]
     fn addresses_are_bounded() {
-        let label = "a".repeat(MAX_LABEL_LEN);
+        let label = "a".repeat(domain::MAX_LABEL_OCTETS);
         let at_bound = format!("x@{label}.{label}.{label}.{}", "a".repeat(61));
-        assert_eq!(at_bound.len() - 2, MAX_DOMAIN_LEN);
+        assert_eq!(at_bound.len() - 2, domain::MAX_NAME_OCTETS);
         assert!(mailbox_list(at_bound.as_bytes()).is_some());
         let over = format!("x@{label}.{label}.{label}.{}", "a".repeat(62));
         assert!(mailbox_list(over.as_bytes()).is_none(), "254 octets");

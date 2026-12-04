@@ -1,7 +1,9 @@
 # PLAN.md — Remaining work
 
-**As of 2026-11-26:** the test suite passes (1 test ignored) with no network
-beyond loopback; clippy, fmt, rustdoc and `cargo audit` are clean on Rust 1.100.0.
+**As of 2026-12-03:** the test suite passes (1 test ignored) with no network
+beyond loopback; clippy, fmt, rustdoc and `cargo audit` are clean on Rust
+1.100.0. A 4-hour fuzzing campaign per target with AddressSanitizer
+(2026-11-29) found nothing.
 
 This file lists only what is **left to do**. How things work is in
 [DESIGN.md](DESIGN.md) (its §13 describes every current gap), and go-live
@@ -26,7 +28,8 @@ optional. Send-side work is post-V1 (§6).
 | Durable spool, maildir delivery, retry with backoff for 5 days, crash-debris sweep | ✅ Done, maildir directories fsynced and their `tmp/` swept |
 | Connection, per-IP and DNS limits; privilege drop; graceful shutdown | ✅ Done, with per-mailbox quotas (authority file, server default) and a free-disk floor. Recipient probing limited per connection and per IP |
 | Submission (587 STARTTLS, 465 implicit TLS) with AUTH and sender grants | ✅ Done: AUTH only on submission listeners and required there; argon2id-hashed credentials file reloaded on SIGHUP, attempt limits |
-| Assurance | ✅ Fuzz targets, run in CI. ⏳ Independent security review not done (§2.4.6) |
+| Composition | ✅ Done: `main.rs` composes the server from the crates (stores, sink, authority, a closure returning each session); per-domain sinks through `mx::RoutingSink` (DESIGN §3, §8) |
+| Assurance | ✅ Fuzz targets, run in CI; one 4-hour ASan campaign per target, clean. ⏳ No independent security review (§2.4.6); the refactor since `53be105` has had no focused review |
 | Pilot deployment | ⏳ Code ready. The DEPLOYMENT.md checklist is not done (§2.1) |
 | S3 storage, per-user encryption, multiple MX hosts | 📐 Designed, not started (§5) |
 
@@ -101,8 +104,11 @@ The one GA blocker left is the independent security review (item 6).
    header scanner and end-of-data checks, DKIM, SPF, DMARC (with the PSL)
    and the DNS decoder (`fuzz/`), run for 30 s each in CI; the first runs
    found one bug (an unstable organizational domain for names with
-   control characters, fixed). Open: an independent security review, and
-   longer fuzzing campaigns (with AddressSanitizer, on a nightly host).
+   control characters, fixed). A 4-hour campaign per target with
+   AddressSanitizer (2026-11-29) found nothing; all targets but `headers`
+   had stopped finding new code. Open: an independent security review, a
+   focused review of the refactored startup, DNS header, drain and
+   connection code, and repeating long campaigns after parser changes.
    (No budget for an external review: the substitute programme — continuous
    fuzzing, internal red teams, interop testing — is in
    [docs/ROLLOUT.md](docs/ROLLOUT.md) §2.)
@@ -133,27 +139,26 @@ One line per open item; DESIGN.md §13 has the impact of each.
 
 ## 4. Code quality
 
-From the design and code assessment in FINDINGS.md (removed; see
-[docs/reviews/](docs/reviews/README.md)). Done:
+The crates and their modules are in DESIGN.md §2 (and `mailparse`'s in
+§11). In short:
 
-- `mailserv/src/main.rs` split into `config`, `server`, `session` (with
-  `session/message.rs` for end of data), `address`, `headers`, `tls` and
-  `verdict` (DESIGN §2); per-message state is one `Transaction` value;
-  DKIM verification runs on the blocking pool; the tests are hermetic.
-  `address` and `headers` are a small library target (`mailserv/src/lib.rs`)
-  so they can be fuzzed.
-- One raw header scanner (`mailparse::extract_raw_headers` and
-  `find_separator`) for DKIM, the From scan, the bare-CR check and
-  verdict stripping; one mailbox-safe character set
-  (`address::is_mailbox_safe`) for RCPT and the maildir sink.
+- `mailserv` is the server only (startup, listeners, TLS, privilege drop,
+  the accept loop and connection driver); `main.rs` composes it, and the
+  stock wiring is `mailserv::compose`.
+- `mx` holds the receiving components, one module per responsibility,
+  each with its trait and one file per implementation: `session`, `sink`
+  (maildir, routing), `spool` (disk), `authority` (file, fixed), `drain`,
+  `trace`, `headers` (end-of-data policy), `auth`, `limit`, `quota`.
+- `mailparse` holds all header parsing the server uses: the raw view, one
+  scanner shared by DKIM and every header check, mailbox-lists and RFC
+  2047 encoded-words. The typed (pest) view is behind the `typed`
+  feature.
 - Every DNS lookup is a `dns::Lookup` (found / absent / temporary error),
   classified in one place and matched exhaustively by SPF, DMARC and the
-  DKIM key fetch. This fixed a fail-open: a DKIM key lookup that got
-  SERVFAIL was "no key", so a `p=reject` domain's legitimate mail got a
-  permanent `550` over a DNS hiccup; it is now deferred.
-- Typed DNS errors (`dns::QueryError`), and verdicts stored under stable
-  names (`pass`, `softfail`, `reject`, ...; older spool files still load).
-- Fuzz targets (`fuzz/`, §2.4.6).
+  DKIM key fetch.
+- Tests are inline in the module they test and hermetic (a mock
+  DNS-over-TLS resolver, `dns::testing`); fuzz targets cover every parser
+  of attacker bytes (`fuzz/`, §2.4.6).
 
 Open: the cleanup and refactoring backlog in
 [docs/reviews/REFACTOR.md](docs/reviews/REFACTOR.md).
@@ -170,7 +175,7 @@ addresses exist lives in the external console. Order: recipient authority
 |---|---|---|
 | **Console-backed authority** | Not started; the `RecipientResolver` seam is ready | HTTP/gRPC (or database) implementation behind the same trait, returning the same `Recipient` fields: routing mailbox, owner, keys, size limit and quota (per user, from the admin console); plus a shared TTL cache beyond the per-session one |
 | **Refusal and admin event stream** | Server side done (structured refusal and delivery logs) | The console aggregates them; possibly a server-side ingest queue if refusal volume demands it |
-| **S3 final storage** (`DeliverySink`) | Not started; the seam is ready | An S3 sink implementing `deliver` (one object per (envelope address, queue ID), idempotent by construction), `usage` (a mailbox's stored bytes, for quotas) and `sweep_debris` (abandoned multipart uploads) |
+| **S3 final storage** (`DeliverySink`) | Not started; the seam is ready (async `deliver`/`usage`; per-domain routing through `mx::RoutingSink`) | An S3 sink implementing `deliver` (one object per (envelope address, queue ID), idempotent by construction) and `usage` (a mailbox's stored bytes, for quotas), plus a task that sweeps abandoned multipart uploads (as `sink::spawn_debris_sweep` does for maildir). With no third-party crates this needs an in-house HTTP client and SigV4 signing |
 | **S3 spool backend** | Not started; the `SpoolWriter`/`SpoolQueue` seams are ready | Staged sync (below) |
 | **Per-user encryption at rest** | Designed (decision below), not started | `PayloadEncryptor::encrypt` takes the recipient key set (keys are already carried in `SpoolRcpt`); the stored payload is already the final message, delivered verbatim |
 | **Multiple MX hosts** (mx1, mx2 for the same domains) | Not started | Needs the shared S3 sink (which also gives every host the same mailbox usage for quotas), `Message-ID` + recipient deduplication in the shared store (two hosts can each accept a copy a sender retried), and authority distribution (console resolver, or atomic publish to every host). Per-host connection, probing and AUTH limits are acceptable at first |
@@ -271,8 +276,9 @@ addresses exist lives in the external console. Order: recipient authority
 - SPF `exp=` explanations (parsed and validated, not used).
 - ARC (needed before any forwarding role).
 - CHUNKING/BDAT, a Milter interface.
-- mailparse: RFC 2047 decoding, `Content-Disposition` (for user-facing
-  tools; the server's display-name check decodes encoded-words itself).
+- mailparse's typed view: apply `decode_encoded_words` to its text
+  fields, and extract `Content-Disposition` (for user-facing tools; the
+  server uses only the raw view).
 
 **Tools:**
 - `smtp-client` sends bare-LF line endings and doesn't read the greeting

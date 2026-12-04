@@ -11,6 +11,7 @@ argon2 = { version = "0.5", features = ["std"] }
 dkim.workspace = true
 dmarc.workspace = true
 dns.workspace = true
+domain.workspace = true
 jiff.workspace = true
 libc.workspace = true
 mailparse.workspace = true

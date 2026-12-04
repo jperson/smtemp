@@ -9,7 +9,16 @@
 //! Update it by replacing the file. Unicode rules are converted to their
 //! ASCII (`xn--`) form when the list is loaded, since mail carries domains
 //! in that form.
+//!
+//! Every name is read through [`domain::normalize_domain`], the one
+//! definition the mail checks share. A name it refuses (an empty label, a
+//! character no hostname label has, longer than a DNS name or label; say
+//! an attacker-chosen DKIM `d=` or `From:` domain) has no organizational
+//! domain, so it can only align with itself. The length bound also bounds
+//! the lookup: the names reaching it are attacker-chosen, and a walk over
+//! thousands of labels cost seconds.
 
+use domain::normalize_domain;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -82,12 +91,12 @@ fn parse(text: &str) -> Rules {
     rules
 }
 
-/// Returns `domain`'s public suffix under the list (trimmed, lowercased,
-/// trailing dot removed): the longest matching rule, an exception rule
+/// Returns `domain`'s public suffix under the list (`domain` in its
+/// canonical form, see [`normalize_domain`]): the longest matching rule, an exception rule
 /// taking precedence, and the implicit `*` rule (the last label) when none
 /// matches. `None` for an empty domain.
 pub fn public_suffix(domain: &str) -> Option<String> {
-    let domain = normalize(domain)?;
+    let domain = normalize_domain(domain)?;
     Some(suffix_of(&domain).0.to_string())
 }
 
@@ -95,7 +104,7 @@ pub fn public_suffix(domain: &str) -> Option<String> {
 /// whether a rule of the list matched (`false`: the implicit `*` rule).
 ///
 /// The candidates are suffixes of `domain` starting at a label boundary,
-/// looked up as slices (no string is built per label). [`normalize`]
+/// looked up as slices (no string is built per label). [`normalize_domain`]
 /// bounds `domain` to a DNS name's length, so the walk is short.
 fn suffix_of(domain: &str) -> (&str, bool) {
     let rules = rules();
@@ -124,7 +133,8 @@ fn suffix_of(domain: &str) -> (&str, bool) {
 /// suffix plus one more label, or `None` when `domain` is itself a public
 /// suffix (or empty).
 ///
-/// Also `None` when no rule of the list matches and `domain` has more
+/// `None` for a name [`normalize_domain`] refuses (it can only align with
+/// itself). Also `None` when no rule of the list matches and `domain` has more
 /// than two labels. The implicit `*` rule would make the last two labels
 /// the organization, but under a suffix the snapshot doesn't know (a TLD
 /// delegated after it was taken, and any registry zone below one) that
@@ -134,7 +144,7 @@ fn suffix_of(domain: &str) -> (&str, bool) {
 /// fails safe. A two-label name under an unknown TLD is still its own
 /// organization.
 pub fn organizational_domain(domain: &str) -> Option<String> {
-    let domain = normalize(domain)?;
+    let domain = normalize_domain(domain)?;
     let (suffix, listed) = suffix_of(&domain);
     if domain.len() == suffix.len() {
         return None;
@@ -152,44 +162,12 @@ pub fn organizational_domain(domain: &str) -> Option<String> {
 /// from the implicit `*` rule: the name sits under a suffix the snapshot
 /// knows (`com`, `co.uk`), so it can belong to a real registrant. `false`
 /// for an unlisted TLD (`example`, `invalid`, a made-up one) and for a
-/// name `normalize` refuses.
+/// name [`normalize_domain`] refuses.
 pub fn has_listed_suffix(domain: &str) -> bool {
-    normalize(domain).is_some_and(|domain| {
+    normalize_domain(domain).is_some_and(|domain| {
         let (suffix, listed) = suffix_of(&domain);
         listed && suffix.len() < domain.len()
     })
-}
-
-/// The longest name [`normalize`] accepts: a DNS name's 253 octets in
-/// text form (RFC 1035 §2.3.4, without the trailing dot).
-const MAX_NAME_LEN: usize = 253;
-
-/// The longest label [`normalize`] accepts (RFC 1035 §2.3.4).
-const MAX_LABEL_LEN: usize = 63;
-
-/// Trim `domain`, drop a trailing dot and lowercase it; `None` if nothing
-/// is left, a label is empty, it has a character no DNS hostname label
-/// has (only letters, digits, `-` and `_` are kept; IDNs arrive in their
-/// `xn--` form), or it is longer than a DNS name or label can be. A name
-/// like that (an attacker-chosen DKIM `d=` or `From:` domain, say) has
-/// no organizational domain, so it can only align with itself. The length
-/// bound also bounds the lookup: the names reaching it are
-/// attacker-chosen, and a walk over thousands of labels cost seconds.
-fn normalize(domain: &str) -> Option<String> {
-    let domain = domain.trim().trim_end_matches('.');
-    if domain.is_empty() || domain.len() > MAX_NAME_LEN {
-        return None;
-    }
-    let domain = domain.to_ascii_lowercase();
-    let label_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-    if domain
-        .split('.')
-        .any(|l| l.is_empty() || l.len() > MAX_LABEL_LEN)
-        || !domain.bytes().all(label_char)
-    {
-        return None;
-    }
-    Some(domain)
 }
 
 /// Convert a list rule to ASCII: each non-ASCII label becomes `xn--` plus

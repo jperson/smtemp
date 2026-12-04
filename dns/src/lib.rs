@@ -404,41 +404,23 @@ mod tests {
         assert!(root_store(&[garbage]).is_err());
     }
 
-    /// Names are checked against the RFC 1035 limits before they can be
-    /// encoded or sent.
+    /// Query names: the root name is encodable (`domain::check_name`
+    /// accepts it) but never queried; one trailing dot and surrounding
+    /// whitespace are normalized away, case is kept, and a name over the
+    /// wire limits is refused (the limits themselves are tested in the
+    /// `domain` crate).
     #[test]
     fn name_limits() {
-        use crate::proto::{check_name, normalize_name};
-        let label = |n: usize| "a".repeat(n);
-
-        assert!(check_name(&format!("{}.example.com", label(63))).is_ok());
-        assert!(check_name(&format!("{}.example.com", label(64))).is_err());
-        // 253 octets in text form is the longest valid name.
-        let long = |total: usize| {
-            let mut s = String::new();
-            while s.len() + 2 <= total {
-                s.push_str("a.");
-            }
-            s.push('a');
-            s.truncate(total);
-            s.trim_end_matches('.').to_string()
-        };
-        assert_eq!(long(253).len(), 253);
-        assert!(check_name(&long(253)).is_ok());
-        assert!(check_name(&format!("{}a.b", long(252))).is_err());
-        for bad in ["a..b", ".a", "a.", ".."] {
-            assert!(check_name(bad).is_err(), "{bad:?} must be refused");
-        }
-        // The root name is encodable, but never queried.
-        assert!(check_name("").is_ok());
+        use crate::proto::normalize_name;
         assert!(normalize_name("").is_err());
         assert!(normalize_name(".").is_err());
-        // One trailing dot and surrounding whitespace are normalized away.
         assert_eq!(normalize_name(" Example.COM. ").unwrap(), "Example.COM");
         assert!(normalize_name("example.com..").is_err());
-        // The error message is bounded even for a huge name.
-        let err = check_name(&label(10_000)).unwrap_err().to_string();
-        assert!(err.len() < 200, "{err}");
+        assert!(normalize_name(&format!("{}.com", "a".repeat(64))).is_err());
+        assert_eq!(
+            normalize_name("_dmarc.x y.example").unwrap(),
+            "_dmarc.x y.example"
+        );
     }
 
     /// The encoder refuses a label it can't represent instead of

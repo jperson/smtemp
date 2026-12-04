@@ -536,11 +536,14 @@ S3 (DNS codec) and B2 (state machine), and diff the session transcripts in
 
 ---
 
-## 11. Progress (2026-11-29)
+## 11. Progress (updated 2026-12-03)
 
-Phases 0–3 are done. The suite passes (384 tests: the original 382, one
-spool test and one DNS header test; 1 ignored). Clippy, rustfmt and rustdoc (`-D warnings`) are
-clean, and the fuzz workspace builds.
+Phases 0–3 are done, and so is the composition work below them. The suite
+passes (1 ignored); clippy, rustfmt and rustdoc (`-D warnings`) are clean,
+and the fuzz workspace builds. Paths in the rows below are where the code
+was when the row was written; later rows (the `mx` crate, `mx` by
+responsibility) moved much of it, and DESIGN.md §2 has the current
+layout.
 
 | Item | Status |
 |---|---|
@@ -555,8 +558,8 @@ clean, and the fuzz workspace builds.
 | W4 per-crate `.gitignore` | Done (removed) |
 | D1 mock DoT resolver | Done: `dns::testing::MockDot` (feature `test-util`), used by dns, spf, mailserv |
 | D2 `write_durable` | Done: `fsutil::write_durable` |
-| D3 + A3 lock poisoning | Done: `mailserv/src/locks.rs`; authority no longer panics on poison |
-| D4 Unix time | Done: `mailserv/src/clock.rs` |
+| D3 + A3 lock poisoning | Done: `locks.rs` (now `mx/src/locks.rs`); authority no longer panics on poison |
+| D4 Unix time | Done: `clock.rs` (now `mx/src/clock.rs`) |
 | D7 `SessionConfig` literals | Done: `testutil::test_session(dns)` baseline |
 | D8 std reimplementations | Done |
 | §5 batch | Done: print-only tests now assert; checked casts in the DNS encoder and punycode; `use super::*` replaced; `refuse_async` → sync `spawn_refusal`; no-op `#[allow(dead_code)]` and `let _ = vec.write_all` removed |
@@ -566,11 +569,11 @@ clean, and the fuzz workspace builds.
 | S2 `UserSession` | **Partly**: 13 cloned config fields replaced by one `cfg` borrow. `AuthState` grouping and passing `mode` to `new()` not done |
 | W5, flake.nix, D5, D6 | Not done |
 | W5 `mailparse/test/` | Done: fixture moved to `mailparse/tests/fixtures/` |
-| S4 `dkim` layout | Done: `signature`, `canon`, `key`, `verify` modules, tests in `src/tests/`; public API unchanged (29 items) |
-| S3 `dns` split | Done: `single` (one-shot queries), `cache`, `stats`, `pipeline`, `client`, tests in `src/tests.rs`; public API unchanged |
+| S4 `dkim` layout | Done: `signature`, `canon`, `key`, `verify` modules; public API unchanged (29 items). Tests inline (see S7) |
+| S3 `dns` split | Done: `single` (one-shot queries), `cache`, `stats`, `pipeline`, `client`; public API unchanged. Tests inline (see S7) |
 | S3 `deku` | Done: hand-written 12-byte header codec (`DnsHeader::from_wire`/`to_wire`), checked equal to deku on all 65,536 flag combinations before deku was removed; `deku` and `bitvec` gone from the lockfile; 60 s fuzz run of `dns_message` clean (8.2M inputs) |
-| B5 lib/bin | Done: every module in the library; `main.rs` is parsing and logging, calling `mailserv::serve` / `mailserv::hash_password` |
-| S1 `server::run` | Done: 40 lines over `prepare_privileged`, `drop_privileges`, `open_authority`, `open_storage`, `spawn_drain`, `Services::build`, `accept_loop`, `graceful_shutdown`. Blocks moved verbatim (all 52 string literals unchanged), startup order unchanged; checked by running the binary (SMTP exchange, SIGHUP, SIGTERM) |
+| B5 lib/bin | Done: every module in the library. (`mailserv::serve` was later removed: `main` composes the server, see Composition step 2) |
+| S1 `server::run` | Done (since superseded by `Startup`/`Server`, Composition steps 1–2): 40 lines over `prepare_privileged`, `drop_privileges`, `open_authority`, `open_storage`, `spawn_drain`, `Services::build`, `accept_loop`, `graceful_shutdown`. Blocks moved verbatim (all 52 string literals unchanged), startup order unchanged; checked by running the binary (SMTP exchange, SIGHUP, SIGTERM) |
 | S5 `mailparse` typed view | Done: behind the `typed` feature (off by default); `pest`/`pest_derive` no longer in the server's build. CI's doc job uses `--all-features`. Decided (2026-11-29): keep the gate and `typed.rs`; the raw view is core. The typed view parses MIME headers only (no multipart bodies or transfer decoding), so MIME body parsing would be new work if content inspection is ever added. CI now lints and tests it explicitly (`-p mailparse --all-features`), instead of through `dkim`'s dev-dependency |
 | S7 test layout | Withdrawn and reverted: every test module moved out (the 8 over 300 lines, and the `dkim`/`dns` tests moved during their splits) is back inline, restored verbatim from `03000ae` |
 | Phase 4 (B1–B4, B6, A2's `Reply`) | Not started |
@@ -579,3 +582,6 @@ clean, and the fuzz workspace builds.
 | Composition, step 3: `mx` crate | Done: `address`, `auth`, `authority`, `clock`, `delivery`, `fsutil`, `headers`, `limit`, `locks`, `quota`, `session` (with `message`), `spool`, `verdict` and `testutil` moved with `git mv`, tests inline. `mailserv` keeps `config`, `server`, `compose`, `tls`, `privdrop`, `hashpw`, `main`. `SessionConfig`'s fields are public. `mx::testutil` (and `auth::test_credentials`, `AuthConfig::from_credentials`, `StorageLimits::unlimited`) are behind the `test-util` feature for `mailserv`'s tests. The `Received:` header's software name is now a constant (`mailserv`); it came from `CARGO_PKG_NAME`, which would have become `mx`. Fuzz targets use `mx::headers`. DESIGN §2–§3 updated |
 | Composition, step 4: async sinks | Done: `DeliverySink::deliver`/`usage` return `SinkFuture` (a boxed `Send` future; no new crates); `deliver` takes `Arc<[u8]>`. `MaildirSink` keeps its file code as `deliver_blocking`/`usage_blocking` and runs it on the blocking pool. `sweep_debris` left the trait: `MaildirSink::sweep_debris`, run hourly by `delivery::spawn_debris_sweep`, which `main` starts. The drain is async (spool calls on the blocking pool), each pass its own task so a sink panic ends only that pass. New `RoutingSink`: per mailbox domain, with a default; `deliver` and `usage` route alike. DESIGN §8 updated. Checked by running the binary (two recipients delivered, quota on) |
 | `mx` by responsibility | Done: each responsibility is a module holding its trait and types, with one file per implementation. `sink` (`DeliverySink`, `SinkFuture`) with `sink/maildir.rs` and `sink/routing.rs`; `spool` (traits and records) with `spool/disk.rs`; `authority` (`RecipientResolver` and its types) with `authority/file.rs` and `authority/fixed.rs`; `drain.rs` and `trace.rs` split out of the old `delivery.rs`. `git mv` kept history on the larger piece of each (`delivery.rs` → `sink/maildir.rs`, `spool.rs` → `spool/disk.rs`, `authority.rs` → `authority/file.rs`). Tests inline with the code they test; `sample_meta` moved to `testutil` (used by the trace and drain tests). `DEBRIS_MIN_AGE` moved to `fsutil` (spool and maildir sweeps). `spawn_drain` takes any `SpoolQueue`. Top-level re-exports unchanged |
+| Whitespace helpers | Done: `is_wsp`, `is_fws`, `trim_fws` defined once in `mailparse`; `dkim`'s `is_wsp`/`trim_fws_bytes` and `mx`'s `trim_header_fws` removed (byte-for-byte the same function; canonicalization unchanged). `dkim` keeps a `&str` wrapper, `trim_fws_str`, for tag parsing |
+| `mailparse` by concern | Done: the address and RFC 2047 parsing moved from `mx::headers` to `mailparse` (`mailbox_list`, was `from_authors`; `MAX_MAILBOXES`, was `MAX_AUTHORS`; `decode_encoded_words`; `unfold`; `header_block`, replacing `header_block_end`), code unchanged. `mailparse` split into `error`, `whitespace`, `raw`, `address`, `encoded_word`, and `typed` with `typed/types.rs` and `typed/fields.rs`; everything re-exported at the root. `mx::headers` keeps the end-of-data policy only. `mailparse` now depends on `base64` (already a workspace dependency); `mx` uses it only in tests. D9 (two address parsers) stands: `mailbox_list` (raw, used) and the typed grammar (unused in production) |
+| One domain rule (new `domain` crate) | Done (2026-12-03): five normalizers with differing rules replaced by `domain::normalize_domain` (no dependencies), used by `mailparse::mailbox_list`, `dmarc` (discovery, `policy_for`, both alignments), `dmarc::psl`, `mx::auth` grants and `mx::address::valid_helo`. `check_name`, `InvalidName` and the 63/253 limits moved there from `dns::proto` (re-exported, API unchanged); `dkim`, `spf` and `mx::headers` use the shared 253 instead of their own. Behaviour changes, all stricter: one trailing dot only (`example.org..` no longer equals `example.org` in the PSL, DMARC discovery or `policy_for`); `aligned_strict` now ignores case and one trailing dot (`example.org.` aligned relaxed but not strict before); grants gain the 253-octet limit; HELO's limit is 253 octets (was 255); only space, tab, CR and LF are trimmed (form feed and Unicode spaces were trimmed by `str::trim`). `dmarc::fetch_policy` fails with the new `DmarcError::InvalidDomain` for a From domain that isn't a hostname instead of finding no policy (unreachable from `mx`, whose `From:` parser applies the same rule first) |

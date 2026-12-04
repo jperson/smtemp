@@ -358,7 +358,7 @@ pub const MAX_CLAIMS: usize = 10;
 
 /// The longest claimed domain [`display_name_claims`] reports in full: a
 /// DNS name's 253 octets.
-const MAX_CLAIM_LEN: usize = 253;
+const MAX_CLAIM_LEN: usize = domain::MAX_NAME_OCTETS;
 
 /// Returns at most [`MAX_CLAIMS`] of the domains [`for_each_address_domain`]
 /// finds in `text` that `keep` accepts, deduplicated and sorted, each cut

@@ -2379,7 +2379,7 @@ mod tests {
     }
 
     /// An over-long `From:` domain is stored whole in the spool metadata and
-    /// printed in the DMARC log record, because `mailbox_address` bounds its
+    /// printed in the DMARC log record, because `mailparse::mailbox_list` bounds its
     /// characters but not its length (see `from_domain_length_is_bounded` in
     /// `headers.rs`). Q4 bound the DKIM tags, the error text, the claims and
     /// `header_token`, so the delivered message stays small — but the sidecar
@@ -3015,7 +3015,7 @@ mod tests {
     /// literal `.record_domain` suffix test, while the record was *found* by
     /// the ancestor walk of `policy_candidates`, which trims trailing dots.
     /// A `From:` domain that keeps a trailing dot (`x@sub.paypal.com..`,
-    /// which [`mailserv::headers::mailbox_address`] accepts because it checks
+    /// which [`mailparse::mailbox_list`] accepts because it checks
     /// a domain's characters and length but not for empty labels) is
     /// therefore treated as the record's own domain: the stricter `sp=`
     /// never applies, and a `p=none; sp=reject` publisher rejects nothing.

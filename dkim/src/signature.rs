@@ -69,8 +69,8 @@ impl<'a> DkimSignature<'a> {
             let Some((name, value)) = segment.split_once('=') else {
                 continue;
             };
-            let name = trim_fws(name);
-            let value = trim_fws(value);
+            let name = trim_fws_str(name);
+            let value = trim_fws_str(value);
             note_tag(&mut seen, name)?;
             match name {
                 "v" => version = Some(value),
@@ -84,7 +84,7 @@ impl<'a> DkimSignature<'a> {
                 "h" => {
                     let headers: Vec<&str> = value
                         .split(':')
-                        .map(trim_fws)
+                        .map(trim_fws_str)
                         .filter(|h| !h.is_empty())
                         .collect();
                     if headers.len() > MAX_SIGNED_HEADERS {
@@ -94,21 +94,21 @@ impl<'a> DkimSignature<'a> {
                 }
                 "l" => {
                     body_length = Some(
-                        trim_fws(value)
+                        trim_fws_str(value)
                             .parse()
                             .map_err(|_| DkimError::InvalidTag("l"))?,
                     )
                 }
                 "t" => {
                     timestamp = Some(
-                        trim_fws(value)
+                        trim_fws_str(value)
                             .parse()
                             .map_err(|_| DkimError::InvalidTag("t"))?,
                     )
                 }
                 "x" => {
                     expiry = Some(
-                        trim_fws(value)
+                        trim_fws_str(value)
                             .parse()
                             .map_err(|_| DkimError::InvalidTag("x"))?,
                     )

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::address::path_domain;
 use crate::headers::{
-    FromHeader, MAX_HEADER_FIELDS, display_name_claims_counted, from_authors, from_header_domain,
+    FromHeader, MAX_HEADER_FIELDS, display_name_claims_counted, from_header_domain,
     header_has_bare_cr, single_from_value, strip_forged_verdicts, too_many_header_fields,
 };
 use crate::quota::INSUFFICIENT_STORAGE;
@@ -162,7 +162,7 @@ impl UserSession {
         // The From authors, on the same tolerant raw scan DMARC uses, so
         // they are the ones a mail client displays.
         let from_value = single_from_value(&raw).ok();
-        let authors = from_value.as_deref().and_then(from_authors);
+        let authors = from_value.as_deref().and_then(mailparse::mailbox_list);
         // A display name naming another organization's address is tagged
         // (a warning header and the spool metadata), never refused: list
         // software does it legitimately.

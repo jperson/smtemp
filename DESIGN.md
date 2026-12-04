@@ -51,7 +51,8 @@ smtp/         wire protocol: state machine, framing, DATA transparency
 spf/          RFC 7208 evaluation over an abstract resolver (SpfResolver)
 dmarc/        RFC 7489 records, policy discovery, alignment, policy
 dkim/         RFC 6376/8463 verification (RSA, Ed25519)
-mailparse/    RFC 5322/2045 headers: raw byte view; typed (pest) view behind `typed`
+mailparse/    RFC 5322/2045/2047 headers: raw byte view, mailbox-lists, encoded-words;
+              typed (pest) view behind `typed`
 dns/          DNS wire codec, pipelined DNS-over-TLS client, TTL cache
 dnsq/         DNS query CLI
 smtp-client/  demo SMTP client
@@ -98,7 +99,9 @@ session.rs     UserSession: the SmtpSession policy (HELO, AUTH, MAIL, RCPT, DATA
                envelope, verdicts and data
 session/message.rs   end of data: header checks, DKIM, DMARC, spool, fast path
 address.rs     envelope syntax: paths, ESMTP parameters, HELO, local-part rules
-headers.rs     raw header checks: the single From:, its authors, bare CRs
+headers.rs     end-of-data header policy: the single From:, its authors, bare CRs,
+               field count, forged-verdict stripping, display-name claims
+               (the parsing is mailparse's)
 verdict.rs     DKIM/DMARC summaries recorded with each message
 quota.rs       storage limits: mailbox quota, free-disk floor
 auth.rs        credentials (argon2id), reload, sender grants
@@ -876,6 +879,26 @@ The Plan column is the section of [PLAN.md](PLAN.md) that tracks the fix.
 |---|---|---|
 | `--auth-senders` grants are read only at startup | Changing what a login may send as needs a restart (revoking the login itself doesn't) | §6 |
 | Submitted mail can only go to hosted recipients | No outbound relay; not a full MSA | §6 |
+
+Inside `mailparse`, one module per concern (all re-exported at the root):
+
+```
+lib.rs           module list and re-exports
+error.rs         MailHeaderError
+whitespace.rs    is_wsp, is_fws, trim_fws, unfold
+raw.rs           the raw view: header_block, find_separator, split_message,
+                 extract_raw_headers, RawHeader, RawMessage, parse_raw_message
+address.rs       mailbox_list: an RFC 5322 mailbox-list read into bounded
+                 (local-part, domain) pairs (MAX_MAILBOXES, DNS-name limits)
+encoded_word.rs  decode_encoded_words: RFC 2047, linear in the value
+typed.rs         the pest view (`typed`): parse_message, parse_headers, the
+                 nesting pre-scan
+  typed/types.rs   MailHeaders and the field value types
+  typed/fields.rs  one handler per field, building MailHeaders
+```
+
+`address.rs` and `encoded_word.rs` work on raw values and are what the
+server's checks use; they are not part of the typed view.
 
 ### Parsing
 

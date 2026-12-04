@@ -32,7 +32,7 @@ use thiserror::Error;
 
 use dns::DnsClient;
 
-use mailparse::{RawHeader, RawMessage, parse_raw_message};
+use mailparse::{RawHeader, RawMessage, is_fws, is_wsp, parse_raw_message, trim_fws};
 
 /// Errors from DKIM signature parsing, key handling, and verification.
 #[derive(Debug, Clone, PartialEq, Error)]

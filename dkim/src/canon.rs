@@ -3,33 +3,21 @@
 
 use super::*;
 
-/// Is byte `b` a WSP (space or tab)? RFC 6376 Section 3.4 folds
-/// CRLF + WSP; WSP here is the character class test.
-pub(crate) fn is_wsp(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+/// Whether `c` is folding whitespace ([`mailparse::is_fws`]: WSP, CR, LF).
+fn is_fws_char(c: char) -> bool {
+    u8::try_from(c).is_ok_and(is_fws)
 }
 
-/// Returns `s` with folding whitespace (WSP, CR, LF) trimmed from both
-/// ends.
-pub(crate) fn trim_fws(s: &str) -> &str {
-    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
+/// Returns the tag text `s` with folding whitespace trimmed from both
+/// ends: [`mailparse::trim_fws`] for `&str`.
+pub(crate) fn trim_fws_str(s: &str) -> &str {
+    s.trim_matches(is_fws_char)
 }
 
 /// Returns the tag value `s` with all folding whitespace (WSP, CR, LF)
 /// removed (e.g. folded base64).
 pub fn strip_fws(s: &str) -> String {
-    s.chars()
-        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
-        .collect()
-}
-
-/// Returns `s` with folding whitespace (WSP, CR, LF) trimmed from both
-/// ends.
-fn trim_fws_bytes(s: &[u8]) -> &[u8] {
-    let is_fws = |b: &u8| is_wsp(*b) || *b == b'\r' || *b == b'\n';
-    let start = s.iter().position(|b| !is_fws(b)).unwrap_or(s.len());
-    let end = s.iter().rposition(|b| !is_fws(b)).map_or(start, |i| i + 1);
-    &s[start..end]
+    s.chars().filter(|&c| !is_fws_char(c)).collect()
 }
 
 /// "relaxed" header canonicalization (RFC 6376 Section 3.4.2) of the
@@ -184,7 +172,7 @@ pub(crate) fn dkim_sig_without_b(raw_value: &[u8]) -> Vec<u8> {
             out.push(b';');
         }
         if let Some(eq) = segment.iter().position(|&b| b == b'=') {
-            let name = trim_fws_bytes(&segment[..eq]);
+            let name = trim_fws(&segment[..eq]);
             if name.eq_ignore_ascii_case(b"b") {
                 // Keep everything up to and including "=", drop the value.
                 out.extend_from_slice(&segment[..eq + 1]);

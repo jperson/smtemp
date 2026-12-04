@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 argon2 = { version = "0.5", features = ["std"] }
-base64.workspace = true
 dkim.workspace = true
 dmarc.workspace = true
 dns.workspace = true
@@ -26,6 +25,7 @@ tracing.workspace = true
 uuid = { version = "1.10.0", features = ["v4", "fast-rng", "serde"] }
 
 [dev-dependencies]
+base64.workspace = true
 dns = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 # Capturing-subscriber tests (AUTH credentials must stay out of logs,

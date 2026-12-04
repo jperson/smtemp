@@ -8,7 +8,7 @@ use mx::headers;
 fuzz_target!(|raw: &[u8]| {
     // The scanner: spans are in order, don't overlap, and lie inside the
     // header block; the separator lies inside the message.
-    let end = headers::header_block_end(raw);
+    let end = mailparse::header_block(raw).len();
     assert!(end <= raw.len());
     let mut previous_end = 0;
     for field in mailparse::extract_raw_headers(&raw[..end]) {
@@ -24,7 +24,7 @@ fuzz_target!(|raw: &[u8]| {
     let _ = headers::header_has_bare_cr(raw);
     let _ = headers::from_header_domain(raw);
     if let Ok(value) = headers::single_from_value(raw) {
-        if let Some(authors) = headers::from_authors(&value) {
+        if let Some(authors) = mailparse::mailbox_list(&value) {
             let _ = headers::display_name_claims(&value, &authors);
         }
     }
@@ -45,7 +45,7 @@ fuzz_target!(|raw: &[u8]| {
     // above it: the block doesn't start with a continuation line, and no
     // continuation line reads as `Authentication-Results:` or
     // `X-Display-Name-Warning:` (AUDIT_20261126 R1/R7).
-    let block = &stripped[..headers::header_block_end(&stripped)];
+    let block = mailparse::header_block(&stripped);
     assert!(!matches!(block.first(), Some(b' ' | b'\t')));
     for line in block.split(|&b| b == b'\n') {
         if matches!(line.first(), Some(b' ' | b'\t')) {

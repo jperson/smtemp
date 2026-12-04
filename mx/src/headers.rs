@@ -1,6 +1,15 @@
 //! The raw header checks run at end of data: finding the single `From:`
-//! header, its authors and domain, and refusing header blocks that
-//! contain a bare CR.
+//! header, its authors and domain, refusing header blocks that contain a
+//! bare CR or too many fields, stripping forged verdict headers, and
+//! finding display-name claims.
+//!
+//! This module holds the receiving policy only. The parsing it builds on
+//! (the header block and its fields, mailbox-lists, RFC 2047) is
+//! `mailparse`'s raw view, the same one DKIM uses.
+
+use std::borrow::Cow;
+
+use mailparse::{decode_encoded_words, header_block, is_wsp, mailbox_list, trim_fws, unfold};
 
 /// The outcome of scanning a raw message for its `From:` header. The
 /// scan tolerates bytes and headers the strict `mailparse` grammar
@@ -38,15 +47,14 @@ pub fn from_header_domain(raw: &[u8]) -> FromHeader {
 /// Returns its unfolded, trimmed value, or the problem as `Err`
 /// ([`FromHeader::None`] / [`FromHeader::Multiple`]). The fields are those
 /// of the shared raw scanner ([`mailparse::extract_raw_headers`] over the
-/// header block, see [`header_block_end`]), the same one DKIM uses, so the
+/// header block, see [`mailparse::header_block`]), the same one DKIM uses, so the
 /// two can't disagree about where a header starts or ends.
 pub fn single_from_value(raw: &[u8]) -> Result<Vec<u8>, FromHeader> {
-    let mut from_values: Vec<Vec<u8>> =
-        mailparse::extract_raw_headers(&raw[..header_block_end(raw)])
-            .iter()
-            .filter(|h| h.name_eq("from"))
-            .map(|h| trim_header_fws(&unfold(h.raw_value)).to_vec())
-            .collect();
+    let mut from_values: Vec<Vec<u8>> = mailparse::extract_raw_headers(header_block(raw))
+        .iter()
+        .filter(|h| h.name_eq("from"))
+        .map(|h| trim_fws(&unfold(h.raw_value)).to_vec())
+        .collect();
     match from_values.len() {
         0 => Err(FromHeader::None),
         1 => Ok(from_values.swap_remove(0)),
@@ -61,25 +69,25 @@ const SENDER_FIELDS: [&str; 3] = ["sender", "resent-sender", "resent-from"];
 
 /// Every `(local-part, domain)` named by a `Sender:`, `Resent-Sender:` or
 /// `Resent-From:` field of `raw`, read with the same scanner and mailbox
-/// parser as the `From:` authors ([`from_authors`]), deduplicated, in
+/// parser as the `From:` authors ([`mailbox_list`]), deduplicated, in
 /// first-seen order. An empty list means the message carries none of
 /// these fields. Returns `None` when any such field cannot be read as a
 /// mailbox list, so a caller checking grants can fail closed rather than
 /// skip it.
 ///
 /// The scan is linear in the message (DESIGN §5): the per-field
-/// [`MAX_AUTHORS`] cap does not bound the total across fields (up to
+/// [`mailparse::MAX_MAILBOXES`] cap does not bound the total across fields (up to
 /// [`MAX_HEADER_FIELDS`] fields), so the cross-field duplicate check
 /// uses a set, not a scan of the list (AUDIT_20261126F H1).
 pub fn sender_identities(raw: &[u8]) -> Option<Vec<(String, String)>> {
     let mut identities: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    for header in mailparse::extract_raw_headers(&raw[..header_block_end(raw)]) {
+    for header in mailparse::extract_raw_headers(header_block(raw)) {
         if !SENDER_FIELDS.iter().any(|name| header.name_eq(name)) {
             continue;
         }
         let value = unfold(header.raw_value);
-        for identity in from_authors(trim_header_fws(&value))? {
+        for identity in mailbox_list(trim_fws(&value))? {
             if seen.insert(identity.clone()) {
                 identities.push(identity);
             }
@@ -88,20 +96,10 @@ pub fn sender_identities(raw: &[u8]) -> Option<Vec<(String, String)>> {
     Some(identities)
 }
 
-/// Unfold the raw header value `value` (RFC 5322 §2.2.3): remove the line
-/// breaks of folded lines, keeping the whitespace after them.
-fn unfold(value: &[u8]) -> Vec<u8> {
-    value
-        .iter()
-        .copied()
-        .filter(|&b| b != b'\r' && b != b'\n')
-        .collect()
-}
-
 /// Whether the header block of `raw` (up to the first empty line)
 /// contains a CR that is not part of a CRLF.
 pub fn header_has_bare_cr(raw: &[u8]) -> bool {
-    let block = &raw[..header_block_end(raw)];
+    let block = header_block(raw);
     block
         .iter()
         .enumerate()
@@ -119,7 +117,7 @@ pub const MAX_HEADER_FIELDS: usize = 1000;
 /// every line that doesn't continue a field (malformed lines included).
 /// Allocates nothing.
 pub fn too_many_header_fields(raw: &[u8], max: usize) -> bool {
-    let block = &raw[..header_block_end(raw)];
+    let block = header_block(raw);
     let starts_field = |line_start: usize| {
         block
             .get(line_start)
@@ -134,37 +132,14 @@ pub fn too_many_header_fields(raw: &[u8], max: usize) -> bool {
     fields > max
 }
 
-/// Returns the length of the header block of the raw message `raw`: up to
-/// the first empty line (the shared [`mailparse::find_separator`]), or all
-/// of `raw` when there is none.
-pub fn header_block_end(raw: &[u8]) -> usize {
-    mailparse::find_separator(raw).map_or(raw.len(), |(header_len, _)| header_len)
-}
-
-/// Returns header `value` with folding whitespace (SP, HTAB, CR, LF)
-/// trimmed from both ends.
-pub fn trim_header_fws(value: &[u8]) -> &[u8] {
-    let is_fws = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
-    let start = value.iter().position(|b| !is_fws(b)).unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|b| !is_fws(b))
-        .map_or(start, |p| p + 1);
-    &value[start..end]
-}
-
-/// Classify the author domain of From header `value`, read as an RFC 5322
-/// mailbox-list (`mailbox *("," mailbox)`, each mailbox either
-/// `addr-spec` or `[display-name] <addr-spec>`).
-///
-/// Comments (`(...)`, nestable) are removed and quoted strings are
-/// opaque, so an `@` inside either can never pick the domain — the
-/// domain is the one a mail client displays. Every mailbox in the list
-/// must yield a plausible domain (`Unparseable` otherwise), and a list
-/// whose mailboxes name more than one domain is `Multiple`: RFC 7489
-/// Section 6.6.1 lets the receiver reject rather than pick one author.
+/// Classify the author domain of From header `value`, read as a
+/// mailbox-list by [`mailbox_list`]: comments and quoted strings never
+/// pick the domain, so it is the one a mail client displays. A list that
+/// doesn't read (or has no mailbox) is `Unparseable`, and one whose
+/// mailboxes name more than one domain is `Multiple`: RFC 7489 Section
+/// 6.6.1 lets the receiver reject rather than pick one author.
 pub fn from_domain_of(value: &[u8]) -> FromHeader {
-    let Some(authors) = from_authors(value) else {
+    let Some(authors) = mailbox_list(value) else {
         return FromHeader::Unparseable;
     };
     let mut domain: Option<String> = None;
@@ -179,165 +154,6 @@ pub fn from_domain_of(value: &[u8]) -> FromHeader {
         None => FromHeader::Unparseable,
     }
 }
-
-/// Every author `(local-part, domain)` of a From header value, read as an
-/// RFC 5322 mailbox-list with the rules of [`from_domain_of`]. `None` when
-/// any mailbox is unparseable or there are none.
-///
-/// The local-part comes from the cleaned value: comments are removed and
-/// quoted-string contents are blanked, so a quoted local-part never matches
-/// a real address. For the authenticated-sender check that is fail-closed:
-/// such an author is only accepted under a whole-domain grant.
-pub fn from_authors(value: &[u8]) -> Option<Vec<(String, String)>> {
-    // Pass 1: drop comments, blank out quoted-string contents.
-    let mut clean: Vec<u8> = Vec::with_capacity(value.len());
-    let (mut depth, mut in_quote, mut escaped) = (0usize, false, false);
-    for &b in value {
-        if escaped {
-            escaped = false;
-            if in_quote {
-                clean.push(b'x');
-            }
-            continue;
-        }
-        match b {
-            b'\\' if in_quote || depth > 0 => escaped = true,
-            b'"' if depth == 0 => {
-                in_quote = !in_quote;
-                clean.push(b'"');
-            }
-            _ if in_quote => clean.push(b'x'),
-            b'(' => depth += 1,
-            b')' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    clean.push(b' ');
-                }
-            }
-            _ if depth > 0 => {}
-            _ => clean.push(b),
-        }
-    }
-    if depth > 0 || in_quote || escaped {
-        return None;
-    }
-
-    // Pass 2: split into mailboxes at top-level commas (commas inside
-    // `<...>` belong to an obsolete route), and read each one as it ends.
-    let mut authors: Vec<(String, String)> = Vec::new();
-    let mut add = |mailbox: &[u8]| -> Option<()> {
-        let mailbox = trim_header_fws(mailbox);
-        if mailbox.is_empty() {
-            return Some(()); // obs-mbox-list permits empty elements
-        }
-        let author = mailbox_address(mailbox)?;
-        // The same author twice is one author (the grant check and the
-        // log need it once); more distinct ones than any real message
-        // has is refused, not cut: every author must be checked.
-        if !authors.contains(&author) {
-            if authors.len() == MAX_AUTHORS {
-                return None;
-            }
-            authors.push(author);
-        }
-        Some(())
-    };
-    let (mut angle, mut start) = (0usize, 0usize);
-    for (i, &b) in clean.iter().enumerate() {
-        match b {
-            b'<' => angle += 1,
-            b'>' => angle = angle.saturating_sub(1),
-            b',' if angle == 0 => {
-                add(&clean[start..i])?;
-                start = i + 1;
-            }
-            // From is a mailbox-list: group syntax is not allowed.
-            b':' | b';' if angle == 0 => return None,
-            _ => {}
-        }
-    }
-    add(&clean[start..])?;
-    (!authors.is_empty()).then_some(authors)
-}
-
-/// The most distinct authors [`from_authors`] reads from one `From:`
-/// field. A real one has a handful; without a bound, continuation lines
-/// (which [`MAX_HEADER_FIELDS`] doesn't count) let one field hold
-/// hundreds of thousands, each kept, checked and logged.
-pub const MAX_AUTHORS: usize = 100;
-
-/// The longest `From:` domain [`mailbox_address`] accepts: a DNS name's
-/// 253 octets in text form (RFC 1035 §2.3.4), as `dmarc::psl` and DKIM
-/// bound theirs.
-const MAX_DOMAIN_LEN: usize = 253;
-
-/// The longest label of a `From:` domain (RFC 1035 §2.3.4).
-const MAX_LABEL_LEN: usize = 63;
-
-/// The longest `From:` local-part [`mailbox_address`] accepts. RFC 5321
-/// §4.5.3.1.1 sets 64 octets for the envelope; this is looser, since a
-/// header address is only displayed, but bounded, since every author is
-/// logged and checked against the sender grants.
-const MAX_LOCAL_PART_LEN: usize = 256;
-
-/// The `(local-part, domain)` of one cleaned mailbox (comments removed,
-/// quoted strings blanked): the addr-spec inside `<...>` when present,
-/// otherwise the whole mailbox. Returns `None` unless the local-part is
-/// non-empty and at most `MAX_LOCAL_PART_LEN` octets, and the domain is
-/// plausible and within a DNS name's length. The domain is lowercased.
-pub fn mailbox_address(mailbox: &[u8]) -> Option<(String, String)> {
-    let addr = match mailbox.iter().position(|&b| b == b'<') {
-        Some(open) => {
-            let rest = &mailbox[open + 1..];
-            let close = rest.iter().position(|&b| b == b'>')?;
-            if !trim_header_fws(&rest[close + 1..]).is_empty() {
-                return None; // trailing junk after the angle-addr
-            }
-            let inner = &rest[..close];
-            // Obsolete route (`@a,@b:addr`): the address follows the ':'.
-            match inner.iter().rposition(|&b| b == b':') {
-                Some(c) => &inner[c + 1..],
-                None => inner,
-            }
-        }
-        None => mailbox,
-    };
-    let addr = trim_header_fws(addr);
-    let at = addr.iter().rposition(|&b| b == b'@')?;
-    let local = trim_header_fws(&addr[..at]);
-    if local.is_empty() {
-        return None; // empty local-part
-    }
-    if local.len() > MAX_LOCAL_PART_LEN {
-        return None;
-    }
-    let domain = trim_header_fws(&addr[at + 1..]);
-    // Strip a trailing dot (fully-qualified form).
-    let domain = domain.strip_suffix(b".").unwrap_or(domain);
-    // A DNS name's length bounds (RFC 1035 §2.3.4): a longer name has no
-    // wire form, so no DMARC lookup could ever be made for it (and it
-    // would be carried whole into the log and the spool metadata).
-    // An empty label (`a..b`, or a second trailing dot) is not a domain
-    // either (RFC 1035 §2.3.1), and the DMARC walk would trim it while
-    // the policy choice saw it (AUDIT_20261126 R4).
-    if domain.is_empty()
-        || domain.len() > MAX_DOMAIN_LEN
-        || domain
-            .split(|&b| b == b'.')
-            .any(|l| l.is_empty() || l.len() > MAX_LABEL_LEN)
-        || !domain
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(local).into_owned(),
-        String::from_utf8_lossy(domain).to_ascii_lowercase(),
-    ))
-}
-
-use std::borrow::Cow;
 
 /// Remove from the header block of `raw` the trace and verdict headers a
 /// sender could forge to look like ours: any `Return-Path:` (RFC 5322
@@ -369,18 +185,17 @@ pub fn strip_forged_verdicts<'r>(raw: &'r [u8], authserv_id: &str) -> Cow<'r, [u
     // Lines first: a removed line can change a field's authserv-id (it
     // may sit before it), so the fields are judged on what remains, and
     // stripping twice changes nothing.
-    let lines = smuggling_lines(&raw[..header_block_end(raw)]);
+    let lines = smuggling_lines(header_block(raw));
     let raw: Cow<'r, [u8]> = if lines.is_empty() {
         Cow::Borrowed(raw)
     } else {
         Cow::Owned(without_spans(raw, &lines))
     };
-    let forged: Vec<std::ops::Range<usize>> =
-        mailparse::extract_raw_headers(&raw[..header_block_end(&raw)])
-            .into_iter()
-            .filter(|h| is_forged_verdict(h, authserv_id))
-            .map(|h| h.span)
-            .collect();
+    let forged: Vec<std::ops::Range<usize>> = mailparse::extract_raw_headers(header_block(&raw))
+        .into_iter()
+        .filter(|h| is_forged_verdict(h, authserv_id))
+        .map(|h| h.span)
+        .collect();
     if forged.is_empty() {
         return raw;
     }
@@ -437,14 +252,13 @@ fn smuggling_lines(block: &[u8]) -> Vec<std::ops::Range<usize>> {
 /// (case-insensitive), optional whitespace (the obsolete `Name :` form),
 /// then a colon.
 fn names_our_verdict(line: &[u8]) -> bool {
-    let is_wsp = |b: &u8| matches!(b, b' ' | b'\t');
-    let text = &line[line.iter().take_while(|b| is_wsp(b)).count()..];
+    let text = &line[line.iter().take_while(|&&b| is_wsp(b)).count()..];
     OUR_VERDICT_HEADERS.iter().any(|name| {
         text.len() >= name.len()
             && text[..name.len()].eq_ignore_ascii_case(name.as_bytes())
             && text[name.len()..]
                 .iter()
-                .find(|b| !is_wsp(b))
+                .find(|&&b| !is_wsp(b))
                 .is_some_and(|&b| b == b':')
     })
 }
@@ -488,7 +302,7 @@ fn auth_results_id(value: &[u8]) -> Option<String> {
 
 /// Returns the domains that the From value `from_value` names in display
 /// names or comments but that belong to none of its `authors` (from
-/// [`from_authors`]), compared by organizational domain: what a reader
+/// [`mailbox_list`]), compared by organizational domain: what a reader
 /// could take for the sender when it isn't, as in `"ceo@victim.example"
 /// <x@attacker.example>`. See [`display_name_claims_counted`], which also
 /// says whether the list was cut; this is its list.
@@ -529,7 +343,7 @@ pub struct Claims {
 /// via Team" <team@lists.example>`), so this is a warning, not a refusal.
 pub fn display_name_claims_counted(from_value: &[u8], authors: &[(String, String)]) -> Claims {
     let org = |d: &str| dmarc::psl::organizational_domain(d).unwrap_or_else(|| d.to_string());
-    // A set: the authors can number up to `MAX_AUTHORS`, and the
+    // A set: the authors can number up to `MAX_MAILBOXES`, and the
     // candidates in the thousands.
     let author_orgs: std::collections::HashSet<String> =
         authors.iter().map(|(_, d)| org(d)).collect();
@@ -625,143 +439,10 @@ fn for_each_address_domain(text: &[u8], mut found: impl FnMut(String)) {
     }
 }
 
-/// Decode the RFC 2047 encoded-words in `value` (`=?charset?B|Q?text?=`)
-/// to their raw bytes, whatever the charset (only ASCII is looked at
-/// afterwards, and every common charset is an ASCII superset). Anything
-/// that isn't a well-formed encoded-word is kept as it is.
-///
-/// Linear in `value`, which is attacker-chosen and can be megabytes (a
-/// folded `From:`): a candidate that turns out not to be an encoded-word
-/// never makes the scan go back over the rest of the value. The end of
-/// each candidate's text (the next `?=`) comes from [`NextCloser`], which
-/// only moves forward; a `B` text is checked for base64 characters
-/// before it is decoded (that check stops at the next candidate's `?`);
-/// a `Q` text stops decoding at the next candidate's `=?`, an invalid
-/// escape.
-fn decode_encoded_words(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len());
-    let mut closer = NextCloser::new(value);
-    let mut i = 0;
-    while i < value.len() {
-        if value[i..].starts_with(b"=?")
-            && let Some((decoded, end)) = decode_one_word(value, i, &mut closer)
-        {
-            out.extend_from_slice(&decoded);
-            i = end;
-            continue;
-        }
-        out.push(value[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Finds the next `?=` in a value, for searches that start further and
-/// further on: the last answer is kept and reused while it is still
-/// ahead of the search, so every byte is scanned about once in all.
-struct NextCloser<'v> {
-    /// The value searched.
-    value: &'v [u8],
-    /// Where the last search started.
-    from: usize,
-    /// Its answer: the offset of the first `?=` at or after `from`, or
-    /// `None` when there is none.
-    found: Option<usize>,
-}
-
-impl<'v> NextCloser<'v> {
-    fn new(value: &'v [u8]) -> Self {
-        let mut closer = NextCloser {
-            value,
-            from: 0,
-            found: None,
-        };
-        closer.found = closer.scan(0);
-        closer
-    }
-
-    /// The offset of the first `?=` at or after `start`.
-    fn at_or_after(&mut self, start: usize) -> Option<usize> {
-        // The last answer holds for any later start up to it, and "none
-        // after `from`" holds for any later start.
-        let still_valid = start >= self.from && self.found.is_none_or(|p| p >= start);
-        if !still_valid {
-            self.from = start;
-            self.found = self.scan(start);
-        }
-        self.found
-    }
-
-    fn scan(&self, start: usize) -> Option<usize> {
-        self.value
-            .get(start..)?
-            .windows(2)
-            .position(|w| w == b"?=")
-            .map(|p| start + p)
-    }
-}
-
-/// Decode the encoded-word that starts at `value[start..]` (with `=?`),
-/// using `closer` to find where its text ends.
-///
-/// Returns the decoded bytes and the offset just past the encoded-word,
-/// or `None` when it isn't one.
-fn decode_one_word(
-    value: &[u8],
-    start: usize,
-    closer: &mut NextCloser<'_>,
-) -> Option<(Vec<u8>, usize)> {
-    // =?charset?enc?text?=
-    let rest = &value[start + 2..];
-    // Stops at the latest at the `?` of the next `=?`.
-    let q1 = rest.iter().position(|&b| b == b'?')?;
-    let enc = *rest.get(q1 + 1)?;
-    if rest.get(q1 + 2) != Some(&b'?') {
-        return None;
-    }
-    let text_start = start + 2 + q1 + 3;
-    let text_end = closer.at_or_after(text_start)?;
-    let text = &value[text_start..text_end];
-    let end = text_end + 2;
-    let decoded = match enc.to_ascii_uppercase() {
-        b'B' => {
-            use base64::Engine as _;
-            let base64_char =
-                |&b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-            if !text.iter().all(base64_char) {
-                return None;
-            }
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .ok()?
-        }
-        b'Q' => {
-            let mut bytes = Vec::new();
-            let mut j = 0;
-            while j < text.len() {
-                match text[j] {
-                    b'_' => bytes.push(b' '),
-                    // `=XX`: a malformed escape makes the whole word not
-                    // an encoded-word, kept as it is.
-                    b'=' => {
-                        let hex = std::str::from_utf8(text.get(j + 1..j + 3)?).ok()?;
-                        bytes.push(u8::from_str_radix(hex, 16).ok()?);
-                        j += 2;
-                    }
-                    b => bytes.push(b),
-                }
-                j += 1;
-            }
-            bytes
-        }
-        _ => return None,
-    };
-    Some((decoded, end))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mailparse::MAX_MAILBOXES;
 
     /// The From scanner reads an RFC 5322 mailbox-list. Folded values are unfolded, comments and quoted
     /// strings never contribute an `@`, the obsolete `From :` spelling
@@ -835,39 +516,6 @@ mod tests {
         );
     }
 
-    /// [`from_authors`] on a string `value`.
-    fn authors(value: &str) -> Option<Vec<(String, String)>> {
-        from_authors(value.as_bytes())
-    }
-
-    /// The author addresses are the ones a mail client displays: comments
-    /// and display names never supply them, every mailbox in the list is
-    /// returned, and groups are refused.
-    #[test]
-    fn from_authors_extracts_displayed_addresses() {
-        let own = |l: &str, d: &str| (l.to_string(), d.to_string());
-        assert_eq!(
-            authors("Alice <Alice@Example.ORG.>"),
-            Some(vec![own("Alice", "example.org")])
-        );
-        assert_eq!(
-            authors("\"ceo@victim.example\" (ceo@victim.example) <a@b.example>"),
-            Some(vec![own("a", "b.example")])
-        );
-        assert_eq!(
-            authors("a@b.example, Mallory <m@evil.example>"),
-            Some(vec![own("a", "b.example"), own("m", "evil.example")])
-        );
-        // A quoted local-part is blanked, so it can't match an exact grant.
-        assert_eq!(
-            authors("\"alice\"@b.example"),
-            Some(vec![own("\"xxxxx\"", "b.example")])
-        );
-        assert_eq!(authors("undisclosed: a@b.example;"), None);
-        assert_eq!(authors("no address here"), None);
-        assert_eq!(authors(""), None);
-    }
-
     /// The header-smuggling shape (a bare CR hiding a second `From:`) and
     /// its variants are detected; CRLF, bare LF, and CRs in the body are not.
     #[test]
@@ -928,30 +576,6 @@ Authentication-Results: mx.example.org; body text stays\r\n";
         );
     }
 
-    /// AUDIT_20261126 R4: a `From:` domain with an empty label has no DNS
-    /// form, so it is not a domain; one trailing dot is still the
-    /// fully-qualified spelling.
-    #[test]
-    fn from_domain_has_no_empty_labels() {
-        assert_eq!(
-            mailbox_address(b"ceo@sub.paypal.com."),
-            Some(("ceo".into(), "sub.paypal.com".into()))
-        );
-        for bad in [
-            &b"ceo@sub.paypal.com.."[..],
-            b"ceo@sub..paypal.com",
-            b"ceo@.paypal.com",
-            b"ceo@.",
-        ] {
-            assert_eq!(
-                mailbox_address(bad),
-                None,
-                "{}",
-                String::from_utf8_lossy(bad)
-            );
-        }
-    }
-
     /// AUDIT_20261126 R1/R7: a continuation line before the first field
     /// (it would extend the header written above the message) and a
     /// continuation line that reads as one of our verdict headers are
@@ -998,7 +622,7 @@ From: a@x.example\r\n\
     #[test]
     fn display_name_claims_find_other_organizations() {
         let claims = |value: &str| {
-            let authors = from_authors(value.as_bytes()).unwrap();
+            let authors = mailbox_list(value.as_bytes()).unwrap();
             display_name_claims(value.as_bytes(), &authors)
         };
         assert_eq!(
@@ -1052,24 +676,6 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
             strip_forged_verdicts(raw, "mx.example.org").as_ref(),
             &b"From: a@x.example\r\ngarbage\r\n ceo@victim.example\r\nSubject: s\r\n\r\nbody\r\n"[..]
         );
-    }
-
-    /// Encoded-words next to and inside each other decode as before: an
-    /// unterminated candidate, a candidate inside another's text, a `B`
-    /// text with a non-base64 byte, and a `Q` text with a `?` in it.
-    #[test]
-    fn encoded_word_edge_cases() {
-        let decode = |v: &str| String::from_utf8(decode_encoded_words(v.as_bytes())).unwrap();
-        assert_eq!(decode("=?a?B?YWI=?= =?a?Q?c_d?="), "ab c d");
-        assert_eq!(decode("=?a?B?YWI=?=?="), "ab?=");
-        assert_eq!(decode("=?a?b?Z =?a?B?YWI=?="), "=?a?b?Z ab");
-        assert_eq!(decode("=?a?B?Y?WI=?="), "=?a?B?Y?WI=?=");
-        assert_eq!(decode("=?a?Q?x?y?="), "x?y");
-        assert_eq!(decode("=?a?Q?x=?a?Q?y?="), "=?a?Q?xy");
-        assert_eq!(decode("=?a?Q?x=4"), "=?a?Q?x=4");
-        assert_eq!(decode("=?"), "=?");
-        assert_eq!(decode("=?a?"), "=?a?");
-        assert_eq!(decode("=?a?B?"), "=?a?B?");
     }
 
     /// Pathological From values cost time linear in their size: an
@@ -1178,7 +784,7 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
     const EXPECTED_MAX_DOMAIN_LEN: usize = 253;
 
     /// A `From:` domain longer than a DNS name is accepted, because
-    /// `mailbox_address` bounds the characters but not the length (the
+    /// `mailbox_list` bounds the characters but not the length (the
     /// data-line cap doesn't help: unfolded continuation lines join into
     /// one domain).
     ///
@@ -1197,7 +803,7 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
     fn from_domain_length_is_bounded() {
         // A label longer than DNS allows is already not a domain.
         assert!(
-            mailbox_address(format!("a@x.{}.com", "a".repeat(64)).as_bytes()).is_none(),
+            mailbox_list(format!("a@x.{}.com", "a".repeat(64)).as_bytes()).is_none(),
             "a 64-octet label has no DNS wire form"
         );
         // And a name longer than a DNS name: 200 KB here, well over the
@@ -1224,10 +830,10 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
     /// message holds its reader's memory per author, not per field.
     ///
     /// Q1 capped the header *fields*, but continuation lines are free and
-    /// `from_authors` (and `address_domains` inside
+    /// `mailbox_list` (and `address_domains` inside
     /// `display_name_claims`) keeps an entry and two `String`s per
     /// mailbox. Measured in release, straight through
-    /// [`single_from_value`] + [`from_authors`] as `end_of_data` calls
+    /// [`single_from_value`] + [`mailbox_list`] as `end_of_data` calls
     /// them: one 9 MiB folded `From:` — two header fields, far under
     /// `MAX_HEADER_FIELDS` — yields 629,146 authors and +127 MB of peak
     /// RSS for that one message (14× the message, where DESIGN §13 and
@@ -1243,7 +849,7 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
         let raw = format!("From: {value}\r\nSubject: s\r\n\r\nbody\r\n");
         assert!(!too_many_header_fields(raw.as_bytes(), MAX_HEADER_FIELDS));
         let value = single_from_value(raw.as_bytes()).unwrap();
-        let authors = from_authors(&value).unwrap();
+        let authors = mailbox_list(&value).unwrap();
         assert_eq!(
             from_domain_of(&value),
             FromHeader::Parsed("x.example".to_string()),
@@ -1317,9 +923,9 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
 
     /// AUDIT_20261126F H1: `sender_identities` must be linear in the
     /// message, like every other end-of-data scan (DESIGN §5). The
-    /// per-field `MAX_AUTHORS` cap does not bound the total across
+    /// per-field `MAX_MAILBOXES` cap does not bound the total across
     /// fields: a message may carry `MAX_HEADER_FIELDS` Sender-family
-    /// fields, each with `MAX_AUTHORS` distinct authors, and the
+    /// fields, each with `MAX_MAILBOXES` distinct authors, and the
     /// cross-field deduplication must not be quadratic in that total.
     /// This probe measures a mid-size hostile input (300 fields × 100
     /// authors = 30 000 identities); a linear scan takes milliseconds.
@@ -1328,7 +934,7 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
         let mut raw = b"From: alice@example.org\r\n".to_vec();
         for f in 0..300 {
             raw.extend_from_slice(b"Sender: ");
-            for a in 0..MAX_AUTHORS {
+            for a in 0..MAX_MAILBOXES {
                 if a > 0 {
                     raw.extend_from_slice(b", ");
                 }
@@ -1340,7 +946,7 @@ Authentication-Results: mx.example.org; dmarc=pass\r\nSubject: s\r\n\r\nbody\r\n
         let start = std::time::Instant::now();
         let identities = sender_identities(&raw).expect("all fields parse");
         let elapsed = start.elapsed();
-        assert_eq!(identities.len(), 300 * MAX_AUTHORS);
+        assert_eq!(identities.len(), 300 * MAX_MAILBOXES);
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "sender_identities took {elapsed:?} on 30k identities: \

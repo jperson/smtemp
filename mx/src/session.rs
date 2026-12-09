@@ -15,12 +15,19 @@ use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
 use crate::address::{
-    clean_path, path_domain, size_param, unsafe_local_part, valid_helo, valid_reverse_path,
+    clean_path, path_domain, size_param, split_address, unsafe_local_part, valid_helo,
+    valid_reverse_path,
 };
 use crate::authority::{self, Resolution};
 use crate::quota::{INSUFFICIENT_STORAGE, MAILBOX_FULL, StorageLimits};
 use crate::verdict::{DkimSummary, DmarcSummary};
 use crate::{auth, limit, sink, spool};
+use replies::{
+    AUTH_REQUIRED, AUTHORITY_UNAVAILABLE, BAD_ADDRESS, BAD_HELO, BAD_RCPT, DIFFERENT_SIZE_LIMIT,
+    DNS_BUSY, MAILBOX_CHECK_FAILED, MESSAGE_TOO_BIG, NEED_MAIL, NO_RECIPIENTS, NO_SUCH_MAILBOX,
+    OVER_RECIPIENT_LIMIT, RELAY_DENIED, SENDER_NOT_OWNED, SPF_FAILED, SPF_PERMERROR, SPF_TEMPFAIL,
+    TLS_ALREADY_ACTIVE, TLS_READY, TLS_UNAVAILABLE, TOO_MANY_RECIPIENTS, TOO_MANY_REFUSED,
+};
 use smtp::SmtpSession;
 use spf::SpfResult;
 
@@ -46,63 +53,6 @@ pub(crate) enum AuthorityAnswer {
     Unavailable(String),
 }
 
-/// RFC 7208 Section 8: the sender is not authorized to use the domain.
-pub(crate) const SPF_FAILED: &[u8] = b"550 5.7.23 SPF validation failed\r\n";
-
-/// RFC 7208 Section 8: transient failure while evaluating SPF; the client
-/// may retry.
-pub(crate) const SPF_TEMPFAIL: &[u8] = b"451 4.4.3 Temporary SPF failure\r\n";
-
-/// RFC 7208 Section 8: the domain's SPF record is unusable.
-pub(crate) const SPF_PERMERROR: &[u8] = b"550 5.7.7 SPF policy error\r\n";
-
-/// RFC 5321 §4.1.1.1: the HELO/EHLO argument is not a domain or address
-/// literal (it would be copied into `Received:`).
-pub(crate) const BAD_HELO: &[u8] = b"501 5.5.2 Invalid HELO/EHLO domain\r\n";
-
-/// An authenticated user's MAIL FROM is not one their login may use
-/// (`--auth-senders`; RFC 3463 5.7.1, delivery not authorized).
-pub(crate) const SENDER_NOT_OWNED: &[u8] =
-    b"553 5.7.1 Sender address not owned by authenticated user\r\n";
-
-/// An authenticated user's message has a `From:` author their login may
-/// not use (RFC 3463 5.7.1).
-pub(crate) const FROM_NOT_OWNED: &[u8] =
-    b"550 5.7.1 From address not owned by authenticated user\r\n";
-
-/// Malformed address in a MAIL FROM path.
-pub(crate) const BAD_ADDRESS: &[u8] = b"501 5.1.7 Bad sender address syntax\r\n";
-
-/// Malformed or unacceptable address in a RCPT TO path (RFC 3463: 5.1.3
-/// bad destination mailbox address syntax).
-pub(crate) const BAD_RCPT: &[u8] = b"553 5.1.3 Bad recipient address syntax\r\n";
-
-/// The source IP's share of DNS-backed checks stayed exhausted for the
-/// whole wait ([`limit::DNS_LIMIT_WAIT`]); retryable.
-pub(crate) const DNS_BUSY: &[u8] =
-    b"451 4.7.0 Too many concurrent DNS checks from your address, try again later\r\n";
-
-/// The header block has a bare CR (RFC 5322 §2.2: CR only occurs in
-/// CRLF). Refused because parsers disagree on where such a line ends.
-pub(crate) const BARE_CR_IN_HEADER: &[u8] = b"550 5.6.0 Message header contains a bare CR\r\n";
-
-/// The header block has more than
-/// [`MAX_HEADER_FIELDS`](crate::headers::MAX_HEADER_FIELDS) fields.
-/// Refused before any header is parsed, since the parsers hold an entry
-/// per field.
-pub(crate) const TOO_MANY_HEADER_FIELDS: &[u8] =
-    b"552 5.3.4 Message header has too many fields\r\n";
-
-/// The DMARC policy lookup failed (SERVFAIL, query timeout): deferred,
-/// never treated as "no policy".
-pub(crate) const DMARC_TEMPFAIL: &[u8] =
-    b"451 4.4.3 Temporary failure looking up the sender's DMARC policy, try again later\r\n";
-
-/// The end-of-data DNS work (DKIM key lookups plus the DMARC policy
-/// fetch) didn't finish within [`END_OF_DATA_DNS_DEADLINE`]; retryable.
-pub(crate) const EOD_DNS_TIMEOUT: &[u8] =
-    b"451 4.4.3 Message checks timed out waiting for DNS, try again later\r\n";
-
 /// The overall time limit for end-of-data DNS work: every DKIM key lookup
 /// and the DMARC policy fetch together. Without it,
 /// up to 5 signatures (`dkim::MAX_SIGNATURES`) each waiting the 5 s
@@ -113,24 +63,8 @@ pub(crate) const EOD_DNS_TIMEOUT: &[u8] =
 /// legitimate mail).
 pub const END_OF_DATA_DNS_DEADLINE: Duration = Duration::from_secs(20);
 
-/// A recipient's mailbox usage couldn't be measured for its quota check
-/// (fail closed: the sender retries).
-pub(crate) const MAILBOX_CHECK_FAILED: &[u8] =
-    b"451 4.3.0 Mailbox check failed, try again later\r\n";
-
 /// RFC 5321 Section 4.5.3.1.8: at least 100 recipients.
 pub(crate) const MAX_RCPT: usize = 100;
-
-/// RFC 5321 Section 3.3: RCPT before an accepted MAIL FROM.
-pub(crate) const NEED_MAIL: &[u8] = b"503 5.5.1 Error: need MAIL command\r\n";
-
-/// RFC 5321 Section 3.3: DATA with no accepted recipients.
-pub(crate) const NO_RECIPIENTS: &[u8] = b"503 5.5.1 No valid recipients\r\n";
-
-/// RFC 5321 Section 4.2.3.4 / 6.2: the message exceeds the advertised size
-/// limit; the rest of the transfer is discarded.
-pub(crate) const MESSAGE_TOO_BIG: &[u8] =
-    b"552 5.3.4 Message size exceeds fixed maximum message size\r\n";
 
 /// Returns the MAIL FROM reply for SPF `result` on the sender identity
 /// (RFC 7208 Section 8): Pass/Neutral/SoftFail/None are accepted (the
@@ -182,16 +116,6 @@ pub(crate) use smtp::ListenerMode;
 fn serialize_mode<S: serde::Serializer>(mode: &ListenerMode, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(mode.name())
 }
-
-/// `421` for a connection, or source IP, that has had too many recipients
-/// refused (address probing): the session ends and the sender retries
-/// later.
-pub(crate) const TOO_MANY_REFUSED: &[u8] =
-    b"421 4.7.0 Too many refused recipients, closing connection\r\n";
-
-/// `530`: a submission listener requires AUTH before MAIL FROM (RFC 4954
-/// §6).
-pub(crate) const AUTH_REQUIRED: &[u8] = b"530 5.7.0 Authentication required\r\n";
 
 /// One mail transaction (RFC 5321 §3.3): created when MAIL FROM is
 /// accepted, dropped at end of data, RSET (including the reset after an
@@ -299,8 +223,6 @@ pub struct UserSession {
 
     /// Unique ID of this connection, for log correlation.
     pub session_id: Uuid,
-    /// This server's domain.
-    domain: String,
     /// The connected client.
     peer: SocketAddr,
 
@@ -373,7 +295,6 @@ impl UserSession {
         UserSession {
             session_id: Uuid::new_v4(),
 
-            domain: cfg.domain.clone(),
             peer,
 
             helo: None,
@@ -639,9 +560,7 @@ impl UserSession {
                 limit,
                 "declared SIZE over the recipient domain's limit",
             );
-            return smtp::Control::reject(
-                b"552 5.3.4 Message size exceeds the recipient's limit\r\n",
-            );
+            return smtp::Control::reject(OVER_RECIPIENT_LIMIT);
         }
         // One transaction carries one size limit. A recipient whose limit
         // differs from those already accepted is deferred to a separate
@@ -654,9 +573,7 @@ impl UserSession {
                 transaction_limit = txn.limit,
                 "recipient deferred: different message size limit"
             );
-            return smtp::Control::tempfail(
-                b"452 4.5.3 Recipient has a different size limit; send it in a separate transaction\r\n",
-            );
+            return smtp::Control::tempfail(DIFFERENT_SIZE_LIMIT);
         }
         if let Some(reply) = self
             .check_mailbox_quota(&addr, &recipient.mailbox, recipient.quota_bytes)
@@ -732,7 +649,7 @@ impl UserSession {
 impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn server_greet(&self) -> Vec<u8> {
-        format!("220 {} SMTP service ready\r\n", self.domain).into_bytes()
+        format!("220 {} SMTP service ready\r\n", self.cfg.domain).into_bytes()
     }
 
     #[instrument(skip(self, arg), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -778,14 +695,14 @@ impl smtp::SmtpSession for UserSession {
             // HELO: single-line reply (RFC 5321 Section 4.1.1.1).
             return smtp::Control::accept(format!(
                 "250 {} Hello [{}]\r\n",
-                self.domain,
+                self.cfg.domain,
                 self.peer.ip()
             ));
         }
 
         // EHLO: multiline capability response (RFC 5321 Section 3.2 —
         // continuations with a dash, final line with a space).
-        let mut reply = format!("250-{} Hello [{}]\r\n", self.domain, self.peer.ip());
+        let mut reply = format!("250-{} Hello [{}]\r\n", self.cfg.domain, self.peer.ip());
         // RFC 1870: the size we actually enforce at DATA time.
         reply.push_str(&format!("250-SIZE {}\r\n", self.cfg.max_data));
         // RFC 3207 Section 2: advertise STARTTLS while TLS is not yet
@@ -807,14 +724,12 @@ impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn starttls(&mut self) -> smtp::Control {
         if self.tls_active {
-            return smtp::Control::reject(b"503 5.5.1 TLS already active\r\n");
+            return smtp::Control::reject(TLS_ALREADY_ACTIVE);
         }
         if !self.starttls_available {
-            return smtp::Control::tempfail(
-                b"454 4.7.0 TLS not available due to local problem\r\n",
-            );
+            return smtp::Control::tempfail(TLS_UNAVAILABLE);
         }
-        smtp::Control::upgrade(b"220 2.0.0 Ready to start TLS\r\n")
+        smtp::Control::upgrade(TLS_READY)
     }
 
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -918,7 +833,7 @@ impl smtp::SmtpSession for UserSession {
         // the null sender is refused (an MUA never sends a bounce). Being
         // authenticated never means "may use any sender".
         if let Some(user) = self.authenticated.as_deref() {
-            let permitted = match (auth::split_address(&addr), self.cfg.auth.as_deref()) {
+            let permitted = match (split_address(&addr), self.cfg.auth.as_deref()) {
                 (Some((local, domain)), Some(auth)) => auth.permits(user, local, domain),
                 _ => false,
             };
@@ -999,7 +914,7 @@ impl smtp::SmtpSession for UserSession {
         }
         // RFC 5321 Section 4.5.3.1.8: at least 100 recipients.
         if txn.rcpt_to.len() >= MAX_RCPT {
-            return smtp::Control::tempfail(b"452 4.5.3 Too many recipients\r\n");
+            return smtp::Control::tempfail(TOO_MANY_RECIPIENTS);
         }
 
         let Some((addr, _params)) = clean_path(path) else {
@@ -1033,7 +948,7 @@ impl smtp::SmtpSession for UserSession {
             AuthorityAnswer::NotHosted => {
                 self.count_refusal();
                 info!(rcpt = %addr, domain = %domain, "relay access denied");
-                smtp::Control::reject(b"550 5.7.1 Relay access denied\r\n")
+                smtp::Control::reject(RELAY_DENIED)
             }
             AuthorityAnswer::Refuse { mode, reason } => {
                 self.count_refusal();
@@ -1051,7 +966,7 @@ impl smtp::SmtpSession for UserSession {
                     reason = ?reason,
                     "recipient refused"
                 );
-                smtp::Control::reject(b"550 5.1.1 No such mailbox\r\n")
+                smtp::Control::reject(NO_SUCH_MAILBOX)
             }
             AuthorityAnswer::Unavailable(message) => {
                 warn!(
@@ -1060,9 +975,7 @@ impl smtp::SmtpSession for UserSession {
                     error = %message,
                     "authority unavailable; refusing temporarily"
                 );
-                smtp::Control::tempfail(
-                    b"451 4.3.0 Recipient resolution unavailable, try again later\r\n",
-                )
+                smtp::Control::tempfail(AUTHORITY_UNAVAILABLE)
             }
         }
     }
@@ -1194,6 +1107,7 @@ pub struct SessionConfig {
 }
 
 mod message;
+mod replies;
 mod sasl;
 
 use sasl::AuthExchange;
@@ -1203,7 +1117,7 @@ mod tests {
     //! Session tests: the policy driven through `SmtpSession` methods and
     //! in-memory streams.
 
-    use super::sasl::{AUTH_BUSY, AUTH_TOO_MANY_FAILURES};
+    use super::replies::*;
     use super::*;
     use crate::testutil::*;
 

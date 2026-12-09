@@ -191,3 +191,57 @@ pub(crate) async fn query_tcp_at(
         .await
         .map_err(|_| anyhow!("DNS query to {endpoint} timed out after {timeout:?}"))?
 }
+#[cfg(test)]
+mod tests {
+    use crate::fixtures::mock_a;
+    use crate::*;
+
+    /// A listener that accepts connections and never sends a byte (a
+    /// stalled resolver). Returns its address.
+    async fn spawn_silent_listener() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock); // keep it open, never answer
+            }
+        });
+        addr
+    }
+
+    /// The one-shot DoT query answers through a real TLS exchange.
+    #[tokio::test]
+    async fn one_shot_tls_query_answers() {
+        let mock = mock_a(None).await;
+        let config = testing::client_config_trusting(&mock.cert);
+        let resp = query_tls_at(mock.addr, config, "a.test", 1, 1, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(resp.answers[0].rdata, QType::A(_)));
+        assert_eq!(mock.queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Against a resolver that never answers, both one-shot transports
+    /// give up at their timeout instead of hanging: the TLS one during
+    /// the handshake, the TCP one waiting for the response.
+    #[tokio::test]
+    async fn one_shot_queries_time_out() {
+        let addr = spawn_silent_listener().await;
+        let timeout = Duration::from_millis(200);
+
+        let started = Instant::now();
+        let err = query_tcp_at(addr, "a.test", 1, 1, timeout)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let started = Instant::now();
+        let err = query_tls_at(addr, default_client_config(), "a.test", 1, 1, timeout)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}

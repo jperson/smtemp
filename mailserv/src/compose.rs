@@ -129,7 +129,7 @@ pub fn authority_from_config(server: &Server) -> Result<Arc<dyn RecipientResolve
     let authority: Arc<dyn RecipientResolver> = match &config.authority {
         Some(path) => {
             let a = FileAuthority::open(path)?;
-            info!(backend = a.name(), file = %path, "recipient authority ready");
+            info!(file = %path, "authority file opened");
             Arc::new(a)
         }
         None => {

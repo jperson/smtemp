@@ -43,10 +43,21 @@ pub fn size_param(params: &str) -> Option<u64> {
     })
 }
 
-/// Returns the domain of the address `addr` (everything after the last
-/// `@`, possibly empty), or `None` when it has no `@`.
+/// Split the address `addr` (brackets removed) into its local-part and
+/// domain at its **last** `@`: a domain can't contain `@`, a quoted
+/// local-part can. The one definition of where the domain starts, used by
+/// every check, route and log that takes an address apart.
+///
+/// Returns `(local, domain)`, either possibly empty (each caller decides
+/// what an empty part means for it), or `None` when there is no `@`.
+pub fn split_address(addr: &str) -> Option<(&str, &str)> {
+    addr.rsplit_once('@')
+}
+
+/// Returns the domain of the address `addr` (see [`split_address`];
+/// possibly empty), or `None` when it has no `@`.
 pub fn path_domain(addr: &str) -> Option<&str> {
-    addr.rsplit_once('@').map(|(_, domain)| domain)
+    split_address(addr).map(|(_, domain)| domain)
 }
 
 /// The local-part safety check for mailbox delivery on `addr`. The
@@ -63,7 +74,7 @@ pub fn path_domain(addr: &str) -> Option<&str> {
 /// the local-part is safe, and also for an address with no `@` (callers
 /// reject those separately).
 pub fn unsafe_local_part(addr: &str) -> Option<&'static str> {
-    let local = addr.rsplit_once('@')?.0;
+    let local = split_address(addr)?.0;
     if local.is_empty() {
         return Some("empty local-part");
     }
@@ -92,7 +103,7 @@ pub fn unsafe_local_part(addr: &str) -> Option<&'static str> {
 /// victim domain while giving SPF nothing it can query, and skip the
 /// SPF Fail rejection (AUDIT_20261126 R2).
 pub fn valid_reverse_path(addr: &str) -> bool {
-    let Some((local, domain)) = addr.rsplit_once('@') else {
+    let Some((local, domain)) = split_address(addr) else {
         return false;
     };
     valid_local_part(local) && !domain.starts_with('[') && valid_helo(domain)
@@ -280,6 +291,22 @@ mod tests {
         ] {
             assert!(!valid_reverse_path(bad), "{bad:?} should be refused");
         }
+    }
+
+    /// The split is at the last `@` (a quoted local-part can hold one);
+    /// empty parts are kept for the caller to judge, and there is no split
+    /// without an `@`.
+    #[test]
+    fn addresses_split_at_the_last_at() {
+        assert_eq!(split_address("a@b.example"), Some(("a", "b.example")));
+        assert_eq!(
+            split_address("\"a@b\"@c.example"),
+            Some(("\"a@b\"", "c.example"))
+        );
+        assert_eq!(split_address("@b.example"), Some(("", "b.example")));
+        assert_eq!(split_address("a@"), Some(("a", "")));
+        assert_eq!(split_address(""), None);
+        assert_eq!(split_address("nodomain"), None);
     }
 
     #[test]

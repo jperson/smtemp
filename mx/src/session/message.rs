@@ -13,10 +13,12 @@ use tracing::{error, info, warn};
 use smtp::SmtpSession;
 use spf::SpfResult;
 
-use super::{
-    BARE_CR_IN_HEADER, DMARC_TEMPFAIL, DNS_BUSY, EOD_DNS_TIMEOUT, FROM_NOT_OWNED, NO_RECIPIENTS,
-    TOO_MANY_HEADER_FIELDS, Transaction, UserSession, log_dns_busy,
+use super::replies::{
+    BARE_CR_IN_HEADER, DKIM_CHECK_FAILED, DMARC_REJECTED, DMARC_TEMPFAIL, DNS_BUSY,
+    EOD_DNS_TIMEOUT, FROM_MISSING, FROM_NOT_OWNED, NO_RECIPIENTS, QUEUEING_FAILED,
+    TOO_MANY_HEADER_FIELDS,
 };
+use super::{Transaction, UserSession, log_dns_busy};
 use crate::address::path_domain;
 use crate::headers::{
     Claims, FromHeader, MAX_HEADER_FIELDS, display_name_claims_counted, from_header_domain,
@@ -26,17 +28,6 @@ use crate::headers::{
 use crate::quota::INSUFFICIENT_STORAGE;
 use crate::verdict::{DkimSummary, DmarcSummary};
 use crate::{sink, spool, trace};
-
-/// The spool write failed: refuse temporarily, so the sender retries.
-const QUEUEING_FAILED: &[u8] = b"451 4.3.0 Error: queueing failed, try again later\r\n";
-
-/// RFC 7489 §6.6.1: no `From:` header, several, or one whose domain can't
-/// be read.
-const FROM_MISSING: &[u8] = b"550 5.7.1 Message rejected: missing or malformed From header\r\n";
-
-/// The From domain's DMARC policy is `reject` and the message failed it.
-const DMARC_REJECTED: &[u8] =
-    b"550 5.7.1 This message does not comply with the required DMARC policy\r\n";
 
 /// A refusal that ends the transaction: the reply to send.
 type Refusal = smtp::Control;
@@ -128,7 +119,7 @@ impl UserSession {
             // Assigned now, because the Received: header names it.
             queue_id: spool::new_queue_id(),
             session_id: self.session_id.to_string(),
-            server_domain: self.domain.to_string(),
+            server_domain: self.cfg.domain.clone(),
             received_at: jiff::Timestamp::now().to_string(),
             peer: self.peer.to_string(),
             helo: self.helo.clone(),
@@ -186,7 +177,7 @@ impl UserSession {
         .await;
         let Ok((raw, summaries)) = verified else {
             error!("DKIM verification task panicked; refusing with a temporary error");
-            return Err(smtp::Control::tempfail(EOD_DNS_TIMEOUT));
+            return Err(smtp::Control::tempfail(DKIM_CHECK_FAILED));
         };
         for summary in &summaries {
             info!(
@@ -459,7 +450,8 @@ impl UserSession {
         meta: spool::SpoolMeta,
         raw: Vec<u8>,
     ) -> Result<Arc<[u8]>, Refusal> {
-        let message = trace::with_trace_headers(&meta, &strip_forged_verdicts(&raw, &self.domain));
+        let message =
+            trace::with_trace_headers(&meta, &strip_forged_verdicts(&raw, &self.cfg.domain));
         // Only the final message is needed from here on: holding the
         // received copy too would double this session's memory while the
         // spool writes.

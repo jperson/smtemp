@@ -308,3 +308,306 @@ pub fn signed_header_data(
 
     Ok(data)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::fixtures::parsed;
+    use crate::*;
+    use mailparse::parse_raw_message;
+    use std::time::{Duration, Instant};
+
+    /// RFC 6376 Section 3.4.5's own relaxed header example, plus the
+    /// collapse rules the RFC pins down.
+    #[test]
+    fn test_relaxed_headers_canonicalization() {
+        // RFC 6376 Section 3.4.5 example: "A: X\r\nB : Y\t\r\n\t Z  \r\n"
+        // canonicalizes to "a:X\r\nb:Y Z\r\n".
+        assert_eq!(relaxed_header(b"A", b" X"), b"a:X");
+        assert_eq!(relaxed_header(b"B ", b"Y \t\r\n\t Z  "), b"b:Y Z");
+    }
+
+    /// Simple header canonicalization keeps the header byte-exact.
+    #[test]
+    fn test_simple_header_canonicalization() {
+        assert_eq!(simple_header(b"A", b" X\r\n"), b"A: X\r\n");
+    }
+
+    /// Relaxed body canonicalization: strip trailing WSP per line,
+    /// collapse interior WSP runs, remove trailing empty lines.
+    #[test]
+    fn test_relaxed_body_canonicalization() {
+        // RFC 6376 Section 3.4.5 example.
+        let body = b" C \r\nD \t E\r\n\r\n\r\n";
+        assert_eq!(relaxed_body(body), b" C\r\nD E\r\n");
+    }
+
+    /// The RFC 6376 Section 3.4.3/3.4.4 edge cases: empty bodies,
+    /// missing final CRLF, and empty-line handling for both algorithms.
+    #[test]
+    fn test_body_canonicalization_edges() {
+        // Trailing empty lines collapse to a single CRLF.
+        assert_eq!(relaxed_body(b"abc\r\n\r\n\r\n"), b"abc\r\n");
+        assert_eq!(simple_body(b"abc\r\n\r\n\r\n"), b"abc\r\n");
+        // Missing final CRLF is added.
+        assert_eq!(relaxed_body(b"abc"), b"abc\r\n");
+        assert_eq!(simple_body(b"abc"), b"abc\r\n");
+        // Whitespace-only lines count as empty for relaxed, but not simple.
+        assert_eq!(relaxed_body(b"abc\r\n \t\r\n"), b"abc\r\n");
+        assert_eq!(simple_body(b"abc\r\n \t\r\n"), b"abc\r\n \t\r\n");
+        // A completely empty body is a single CRLF.
+        assert_eq!(relaxed_body(b""), b"\r\n");
+        assert_eq!(simple_body(b""), b"\r\n");
+    }
+
+    /// Removing the `b=` value for signing produces the signed form:
+    /// the tag name and separators survive, the value is gone.
+    #[test]
+    fn test_dkim_sig_without_b() {
+        let raw = b"v=1; a=rsa-sha256; d=x.com; s=s; bh=abc=; h=From; b=OcGM\r\n\t bHQ7==";
+        assert_eq!(
+            dkim_sig_without_b(raw),
+            b"v=1; a=rsa-sha256; d=x.com; s=s; bh=abc=; h=From; b="
+        );
+    }
+
+    /// The computed body hash of the test message matches the fixture's
+    /// `bh=` value, and the comparison helpers agree.
+    #[test]
+    fn body_hash_of_signed_message() {
+        let msg = parsed();
+        let sigs = find_signatures(&msg);
+        assert_eq!(sigs.len(), 1);
+
+        let sig = &sigs[0].signature;
+        assert_eq!(sig.domain, "protonmail.com");
+        assert_eq!(sig.body_canon, "relaxed");
+
+        let computed = body_hash(&msg, sig).unwrap();
+        assert_eq!(
+            computed, "LoQNOtBdVrW1DkKLO+B8DbyvRjaJPX2KKa3t84PnfxY=",
+            "computed body hash must match the signature's bh= tag"
+        );
+
+        assert!(body_hash_matches(&msg, sig).unwrap());
+        assert_eq!(verify_body_hashes(&msg), vec![(sig.clone(), true)]);
+    }
+
+    /// The signed header data of a real-world-shaped message is
+    /// assembled in `h=` order with canonicalization and CRLF folding
+    /// exactly as RFC 6376 Section 3.7 prescribes.
+    #[test]
+    fn signed_header_data_of_real_message() {
+        let msg = parsed();
+        let sigs = find_signatures(&msg);
+        let parsed = &sigs[0];
+
+        let data = signed_header_data(&msg, &parsed.signature, parsed.header).unwrap();
+
+        // First h= entry is Date; relaxed-canonicalized, each header is
+        // followed by CRLF.
+        assert!(data.starts_with(b"date:Sat, 02 Nov 2024 01:16:06 +0000\r\n"));
+        // The DKIM-Signature (b= emptied) is last, with no trailing CRLF.
+        assert!(data.ends_with(b"b="));
+        // All six distinct signed headers present in the message are
+        // included exactly once each (h= lists several names twice, but the
+        // message has only one instance of each).
+        let expected_lines: [&[u8]; 4] = [
+            b"date:Sat, 02 Nov 2024 01:16:06 +0000\r\n",
+            b"to:\"jrperson@gmail.com\" <jrperson@gmail.com>\r\n",
+            b"from:Jason Person <jason.person@protonmail.com>\r\n",
+            b"subject:Test\r\n",
+        ];
+        for line in expected_lines {
+            assert!(
+                data.windows(line.len()).any(|w| w == line),
+                "signed header data is missing: {:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    /// RFC 6376 Section 5.4.2: `h=` selects headers bottom-up, and each
+    /// header instance is used at most once - over-subscription stops
+    /// at the instances that exist.
+    #[test]
+    fn header_selection_is_bottom_up_and_single_use() {
+        let raw = b"X-Test: one\r\nSubject: s\r\nX-Test: two\r\n\r\nbody\r\n";
+        let msg = parse_raw_message(raw).unwrap();
+
+        let sig = DkimSignature::parse(
+            "v=1; a=rsa-sha256; b=abc; bh=abc; d=x.com; s=sel; c=relaxed/relaxed; h=from:x-test:x-test",
+        )
+        .unwrap();
+        // Stand-in signature header (its own b= handling is tested above).
+        let stand_in = msg.headers.iter().find(|h| h.name_eq("subject")).unwrap();
+
+        let data = signed_header_data(&msg, &sig, stand_in).unwrap();
+        // Bottom-up: "two" is selected before "one".
+        assert!(data.starts_with(b"x-test:two\r\nx-test:one\r\n"));
+        // The signature header itself is appended last, without trailing CRLF.
+        assert!(data.ends_with(b"subject:s"));
+    }
+
+    /// Header selection with the per-name index keeps RFC 6376 §5.4.2
+    /// semantics: bottom-up, each instance used once, case-insensitive,
+    /// absent or exhausted names contribute nothing.
+    #[test]
+    fn signed_header_selection_order() {
+        let raw = b"X-A: 1\r\nx-b: 2\r\nX-A: 3\r\nDKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=d; s=s; bh=x; b=; h=x-a:X-B:X-A:X-A:missing:from\r\n\r\n";
+        let msg = parse_raw_message(raw).unwrap();
+        let parsed = &find_signatures(&msg)[0];
+        let data = signed_header_data(&msg, &parsed.signature, parsed.header).unwrap();
+        let data = String::from_utf8(data).unwrap();
+        assert!(
+            data.starts_with("X-A: 3\r\nx-b: 2\r\nX-A: 1\r\nDKIM-Signature:"),
+            "{data:?}"
+        );
+    }
+
+    /// An `h=` list over MAX_SIGNED_HEADERS is refused, and selection is
+    /// linear: a list at the cap against 200,000 headers finishes promptly.
+    #[test]
+    fn signed_header_list_is_bounded_and_linear() {
+        let names = |n: usize| vec!["z"; n].join(":");
+        let too_long = format!(
+            "v=1; a=rsa-sha256; d=d; s=s; bh=x; b=x; h=from:{}",
+            names(MAX_SIGNED_HEADERS)
+        );
+        assert!(matches!(
+            DkimSignature::parse(&too_long),
+            Err(DkimError::InvalidTag("h"))
+        ));
+
+        let mut raw = format!(
+            "DKIM-Signature: v=1; a=rsa-sha256; d=d; s=s; bh=x; b=x; h=from:{}\r\n",
+            names(MAX_SIGNED_HEADERS - 1)
+        );
+        for i in 0..200_000 {
+            raw.push_str(&format!("X-F{i}: v\r\n"));
+        }
+        raw.push_str("\r\nbody\r\n");
+        let msg = parse_raw_message(raw.as_bytes()).unwrap();
+        let parsed = &find_signatures(&msg)[0];
+        let started = std::time::Instant::now();
+        signed_header_data(&msg, &parsed.signature, parsed.header).unwrap();
+        // A quadratic scan would be ~51M comparisons here; linear is ~1 ms.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // Bounded work over attacker-chosen structure: tag lists and body line
+    // structure cost time and memory linear in the bytes, never per pair
+    // of tags or per line allocated.
+
+    /// The canonicalization before streaming: per-line vectors, joined.
+    /// Kept as an oracle for the streaming version.
+    fn reference_body(alg: &str, body: &[u8]) -> Vec<u8> {
+        let mut lines: Vec<Vec<u8>> = body
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .map(|line| {
+                if alg != "relaxed" {
+                    return line.to_vec();
+                }
+                let mut out = Vec::new();
+                let mut pending_wsp = false;
+                for &b in line {
+                    if is_wsp(b) {
+                        pending_wsp = true;
+                    } else {
+                        if pending_wsp {
+                            out.push(b' ');
+                        }
+                        out.push(b);
+                        pending_wsp = false;
+                    }
+                }
+                out
+            })
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            return b"\r\n".to_vec();
+        }
+        let mut out = lines.join(&b"\r\n"[..]);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    /// The streaming canonicalization produces exactly what the per-line
+    /// one did, for both algorithms, over every short combination of the
+    /// bytes that matter (text, WSP, CR, LF).
+    #[test]
+    fn streaming_body_canonicalization_matches_reference() {
+        let alphabet = *b"a \t\r\n";
+        // Every string of up to 7 symbols.
+        let mut bodies: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut last: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..7 {
+            last = last
+                .iter()
+                .flat_map(|b| {
+                    alphabet.iter().map(move |&c| {
+                        let mut b = b.clone();
+                        b.push(c);
+                        b
+                    })
+                })
+                .collect();
+            bodies.extend(last.iter().cloned());
+        }
+        for body in &bodies {
+            for alg in ["relaxed", "simple"] {
+                assert_eq!(
+                    canonicalize_body(alg, body),
+                    reference_body(alg, body),
+                    "{alg} {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+    }
+
+    /// `l=` hashing is unchanged: the hash covers exactly the first `l`
+    /// canonical bytes.
+    #[test]
+    fn body_length_truncates_the_streamed_hash() {
+        let raw = b"From: a@example.org\r\n\r\nline one\r\n  line   two \r\n\r\n";
+        let msg = parse_raw_message(raw).unwrap();
+        let canon = relaxed_body(msg.body);
+        for l in [0, 1, 5, canon.len() - 1, canon.len(), canon.len() + 10] {
+            let tags =
+                format!("v=1; a=rsa-sha256; c=relaxed/relaxed; d=d; s=s; h=From; bh=x; b=x; l={l}");
+            let sig = DkimSignature::parse(&tags).unwrap();
+            let expected = BASE64_STANDARD.encode(Sha256::digest(&canon[..l.min(canon.len())]));
+            assert_eq!(body_hash(&msg, &sig).unwrap(), expected, "l={l}");
+        }
+    }
+
+    /// Millions of one-byte body lines under a relaxed signature cost one
+    /// pass, not one allocation per line.
+    #[test]
+    fn many_body_lines_hash_in_one_pass() {
+        let mut raw = b"From: a@example.org\r\n\r\n".to_vec();
+        for _ in 0..1_000_000 {
+            raw.extend_from_slice(b"x\r\n");
+        }
+        let msg = parse_raw_message(&raw).unwrap();
+        let sig = DkimSignature::parse(
+            "v=1; a=rsa-sha256; c=relaxed/relaxed; d=d; s=s; h=From; bh=x; b=x",
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(body_hash(&msg, &sig).is_ok());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+}

@@ -305,3 +305,368 @@ async fn write_loop(
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    /// A pipelining-capable mock DoT resolver.
+    struct Mock {
+        addr: std::net::SocketAddr,
+        cert: rustls_pki_types::CertificateDer<'static>,
+        conns: Arc<std::sync::atomic::AtomicU32>,
+        queries: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    /// How the mock answers.
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        /// Every query is answered concurrently after `delay_for(name)`,
+        /// so replies come back in completion order, not query order.
+        Concurrent(fn(&str) -> Duration),
+        /// Like `Concurrent` (no delay), except the first connection
+        /// reads this many queries and then closes without answering.
+        CloseFirstAfter(u32),
+        /// Read this many queries, then answer them all in reverse order
+        /// in a single write (several replies arrive in one read).
+        ReverseBatch(usize),
+    }
+
+    /// A response to `query`: one A record (192.0.2.1) with TTL 0, so
+    /// nothing is cached and repeated names reach the mock.
+    fn mock_answer(query: &DnsMessage) -> Vec<u8> {
+        let mut resp = DnsMessage::new(query.header.transaction_id, query.questions.clone());
+        resp.header.qr = 1;
+        resp.answers.push(DnsResourceRecord {
+            name: Label::new(String::new()),
+            record_type: 1,
+            record_class: 1,
+            ttl: 0,
+            rdlength: 4,
+            rdata: QType::A("192.0.2.1".parse().unwrap()),
+        });
+        let bytes = resp.to_vec().unwrap();
+        let mut frame = (bytes.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        frame
+    }
+
+    async fn spawn_mock(mode: MockMode) -> Mock {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let (acceptor, cert_der) = testing::self_signed_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicU32::new(0));
+        let queries = Arc::new(AtomicU32::new(0));
+
+        let (conns_task, queries_task) = (Arc::clone(&conns), Arc::clone(&queries));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let conn_number = conns_task.fetch_add(1, Ordering::SeqCst) + 1;
+                let acceptor = acceptor.clone();
+                let queries = Arc::clone(&queries_task);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let (mut rd, mut wr) = tokio::io::split(tls);
+                    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let writer = tokio::spawn(async move {
+                        while let Some(frame) = rx.recv().await {
+                            if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    let mut batch: Vec<DnsMessage> = Vec::new();
+                    let mut read_on_conn = 0u32;
+                    while let Ok(len) = rd.read_u16().await {
+                        let mut buf = vec![0; usize::from(len)];
+                        if rd.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+                        let Ok((_, query)) = DnsMessage::from_bytes(&buf) else {
+                            break;
+                        };
+                        queries.fetch_add(1, Ordering::SeqCst);
+                        read_on_conn += 1;
+                        match mode {
+                            MockMode::Concurrent(delay_for) => {
+                                let name = String::from(&query.questions[0].name);
+                                let tx = tx.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(delay_for(&name)).await;
+                                    let _ = tx.send(mock_answer(&query));
+                                });
+                            }
+                            MockMode::CloseFirstAfter(n) => {
+                                if conn_number == 1 {
+                                    if read_on_conn >= n {
+                                        // Close with every query unanswered.
+                                        writer.abort();
+                                        return;
+                                    }
+                                } else {
+                                    let _ = tx.send(mock_answer(&query));
+                                }
+                            }
+                            MockMode::ReverseBatch(n) => {
+                                batch.push(query);
+                                if batch.len() == n {
+                                    let mut all = Vec::new();
+                                    for q in batch.drain(..).rev() {
+                                        all.extend(mock_answer(&q));
+                                    }
+                                    let _ = tx.send(all);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Mock {
+            addr,
+            cert: cert_der,
+            conns,
+            queries,
+        }
+    }
+
+    /// A client trusting `mock`'s certificate and dialing its port.
+    fn mock_client(mock: &Mock, timeout: Duration) -> DnsClient {
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(mock.cert.clone()).unwrap();
+        let config = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        DnsClient::with_config(
+            "127.0.0.1".parse().unwrap(),
+            config,
+            timeout,
+            Some(format!("127.0.0.1:{}", mock.addr.port())),
+        )
+    }
+
+    /// Names starting with "slow" answer after 1.5 s; "late" after 800 ms.
+    fn slow_names(name: &str) -> Duration {
+        if name.starts_with("slow") {
+            Duration::from_millis(1500)
+        } else if name.starts_with("late") {
+            Duration::from_millis(800)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Several queries on ONE connection; the resolver answers them in
+    /// reverse order, all in a single write. Every query gets its own
+    /// answer (matched by ID and question), on one connection.
+    #[tokio::test]
+    async fn out_of_order_replies_in_one_read_are_matched() {
+        let mock = spawn_mock(MockMode::ReverseBatch(3)).await;
+        let client = Arc::new(mock_client(&mock, Duration::from_secs(5)).with_connections(1));
+        let mut tasks = Vec::new();
+        for name in ["one.test", "two.test", "three.test"] {
+            let client = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                let resp = client.query(name, 1).await.unwrap();
+                String::from(&resp.questions[0].name)
+            }));
+        }
+        for (task, name) in tasks
+            .into_iter()
+            .zip(["one.test", "two.test", "three.test"])
+        {
+            assert_eq!(task.await.unwrap(), name, "each query gets its own answer");
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(
+            mock.conns.load(SeqCst),
+            1,
+            "all three shared one connection"
+        );
+        assert_eq!(client.stats().exchanges_ok, 3);
+    }
+
+    /// With a single connection, a fast query sent while a slow one is
+    /// pending completes first (it is not queued behind it).
+    #[tokio::test]
+    async fn fast_query_overtakes_slow_one_on_the_same_connection() {
+        let mock = spawn_mock(MockMode::Concurrent(slow_names)).await;
+        let client = Arc::new(mock_client(&mock, Duration::from_secs(5)).with_connections(1));
+        let slow = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.query("slow.test", 1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        client.query("fast.test", 1).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "fast query waited {:?}",
+            started.elapsed()
+        );
+        slow.await.unwrap().unwrap();
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(mock.conns.load(SeqCst), 1);
+        assert_eq!(client.stats().peak_in_flight, 2);
+    }
+
+    /// A query that times out abandons its ID; the connection stays up,
+    /// the next query uses it, and the late reply is discarded.
+    #[tokio::test]
+    async fn timeout_keeps_the_connection_and_discards_the_late_reply() {
+        let mock = spawn_mock(MockMode::Concurrent(slow_names)).await;
+        let client = mock_client(&mock, Duration::from_millis(300)).with_connections(1);
+
+        let err = client.query("late.test", 1).await.unwrap_err();
+        assert_eq!(err, QueryError::TimedOut);
+        client.query("fast.test", 1).await.unwrap();
+
+        // The late reply arrives ~800 ms after it was sent.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        client.query("fast2.test", 1).await.unwrap();
+
+        use std::sync::atomic::Ordering::SeqCst;
+        let stats = client.stats();
+        assert_eq!(
+            mock.conns.load(SeqCst),
+            1,
+            "the timeout did not cost a reconnect"
+        );
+        assert_eq!(stats.connects, 1);
+        assert_eq!(stats.timeouts, 1);
+        assert_eq!(stats.late_replies, 1);
+        assert_eq!(stats.exchange_errors, 0);
+        assert_eq!(stats.exchanges_ok, 2);
+    }
+
+    /// The resolver closes a connection with several queries pending:
+    /// every waiter fails and retries once on a new connection, and all
+    /// of them succeed.
+    #[tokio::test]
+    async fn connection_close_retries_every_pending_query() {
+        let mock = spawn_mock(MockMode::CloseFirstAfter(3)).await;
+        let client = Arc::new(mock_client(&mock, Duration::from_secs(5)).with_connections(1));
+        let mut tasks = Vec::new();
+        for name in ["a.test", "b.test", "c.test"] {
+            let client = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move { client.query(name, 1).await }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        let stats = client.stats();
+        assert_eq!(mock.conns.load(SeqCst), 2);
+        assert_eq!(mock.queries.load(SeqCst), 6, "3 unanswered + 3 retried");
+        assert_eq!(stats.exchange_errors, 3);
+        assert_eq!(stats.exchanges_ok, 3);
+    }
+
+    /// Back-pressure: with every connection at its in-flight limit, a
+    /// further query waits for capacity (and is counted as a wait)
+    /// instead of exceeding the limit.
+    #[tokio::test]
+    async fn in_flight_limit_applies_back_pressure() {
+        let mock = spawn_mock(MockMode::Concurrent(slow_names)).await;
+        let client = Arc::new(
+            mock_client(&mock, Duration::from_secs(5))
+                .with_connections(1)
+                .with_max_in_flight(2),
+        );
+        let mut slow = Vec::new();
+        for i in 0..2 {
+            let client = Arc::clone(&client);
+            slow.push(tokio::spawn(async move {
+                client.query(&format!("slow{i}.test"), 1).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.stats().in_flight, 2);
+
+        let started = Instant::now();
+        client.query("fast.test", 1).await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(1000),
+            "the third query should wait for capacity, waited {waited:?}"
+        );
+        for task in slow {
+            task.await.unwrap().unwrap();
+        }
+        let stats = client.stats();
+        assert_eq!(stats.waits, 1);
+        assert_eq!(stats.peak_in_flight, 2, "the limit was never exceeded");
+        assert_eq!(stats.waiting, 0);
+    }
+
+    /// A cancelled query frees its capacity, its slot load, and its
+    /// in-flight table entry; its eventual reply is discarded as late.
+    #[tokio::test]
+    async fn cancelled_query_frees_its_in_flight_entry() {
+        let mock = spawn_mock(MockMode::Concurrent(slow_names)).await;
+        let client = Arc::new(mock_client(&mock, Duration::from_secs(5)).with_connections(1));
+        let cancelled = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.query("slow.test", 1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.stats().in_flight, 1);
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        let stats = client.stats();
+        assert_eq!(stats.in_flight, 0);
+        assert_eq!(client.slots[0].load.load(Ordering::Relaxed), 0);
+        let pipeline = client.slots[0].conn.lock().await.clone().unwrap();
+        assert!(lock(&pipeline.shared.table).queries.is_empty());
+        assert_eq!(
+            client.capacity.available_permits(),
+            client.max_in_flight(),
+            "capacity returned"
+        );
+
+        // The slow reply still arrives and is discarded; the connection
+        // stays usable.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        client.query("fast.test", 1).await.unwrap();
+        assert_eq!(client.stats().late_replies, 1);
+        assert!(!pipeline.is_closed());
+    }
+
+    /// 20 slow lookups in flight leave a fast lookup unaffected at the
+    /// default configuration. (A connection pool without pipelining fails
+    /// this: a handful of slow lookups would stall every other one.)
+    #[tokio::test]
+    async fn many_slow_lookups_do_not_stall_others() {
+        let mock = spawn_mock(MockMode::Concurrent(slow_names)).await;
+        let client = Arc::new(mock_client(&mock, Duration::from_secs(5)));
+        let mut slow = Vec::new();
+        for i in 0..20 {
+            let client = Arc::clone(&client);
+            slow.push(tokio::spawn(async move {
+                client.query(&format!("slow{i}.test"), 1).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(client.stats().in_flight, 20);
+
+        let started = Instant::now();
+        client.query("fast.test", 1).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "fast lookup waited {:?} behind 20 slow ones",
+            started.elapsed()
+        );
+        for task in slow {
+            task.await.unwrap().unwrap();
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        assert!(mock.conns.load(SeqCst) <= DEFAULT_CONNECTIONS as u32);
+        assert_eq!(client.stats().waits, 0);
+    }
+}

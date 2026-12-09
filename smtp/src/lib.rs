@@ -211,6 +211,12 @@ impl ListenerMode {
         self != ListenerMode::Mx
     }
 
+    /// Whether TLS starts with the first byte (port 465, RFC 8314), so the
+    /// handshake comes before the greeting and STARTTLS is never offered.
+    pub fn implicit_tls(self) -> bool {
+        self == ListenerMode::Submissions
+    }
+
     /// The mode's name, as written in logs (`Mx`, `Submission`,
     /// `Submissions`).
     pub fn name(self) -> &'static str {
@@ -878,11 +884,10 @@ pub trait SmtpSession {
                         Some(arg) => match arg.iter().position(|&b| b == b' ') {
                             Some(i) => (
                                 &arg[..i],
-                                Some(
-                                    std::str::from_utf8(arg[i + 1..].trim_ascii_end())
-                                        .unwrap_or("")
-                                        .as_bytes(),
-                                ),
+                                // The raw bytes: the policy's base64 decoding
+                                // refuses anything that isn't base64 (a
+                                // non-UTF-8 response used to become empty).
+                                Some(arg[i + 1..].trim_ascii_end()),
                             ),
                             None => (arg, None),
                         },
@@ -2093,6 +2098,23 @@ mod tests {
         )
         .await;
         assert_eq!(s.authenticated.as_deref(), Some("alice"));
+    }
+
+    /// A non-UTF-8 initial response reaches the policy as it was sent, so
+    /// base64 decoding refuses it; it used to arrive as an empty response,
+    /// which LOGIN took for an empty user name and prompted on.
+    #[tokio::test]
+    async fn non_utf8_initial_response_is_refused() {
+        let mut s = tls_session();
+        expect(
+            &mut s,
+            SmtpState::Ready,
+            b"AUTH LOGIN \xff\xfe\r\n",
+            b"501 5.5.2 Invalid base64 data\r\n",
+            SmtpState::Ready,
+        )
+        .await;
+        assert_eq!(s.auth_login_user, None);
     }
 
     #[tokio::test]

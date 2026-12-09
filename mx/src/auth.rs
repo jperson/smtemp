@@ -20,70 +20,25 @@
 //! per source IP, bounded in concurrency, and run on the blocking pool;
 //! the hash comparison itself is constant-time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHashString, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHashString, PasswordVerifier};
 
 use crate::limit::{AUTH_FAILURE_WINDOW, AUTH_FAILURES_PER_IP, FailureLimiter};
 
-/// Hash `password` for the credentials file: argon2id (v19) with the
-/// crate's default parameters (19 MiB of memory, 2 passes, 1 lane: the
-/// OWASP baseline) and a random 16-byte salt.
-///
-/// Returns the PHC string, e.g. `$argon2id$v=19$m=19456,t=2,p=1$...`.
-///
-/// # Errors
-///
-/// Hashing fails (not expected with the default parameters).
-pub fn hash_password(password: &str) -> Result<String> {
-    hash_with(Argon2::default(), password)
-}
+mod grants;
+mod password;
 
-/// Hash `password` with the argon2 context `argon2` and a random salt.
-///
-/// # Errors
-///
-/// Hashing fails (invalid parameters).
-fn hash_with(argon2: Argon2<'_>, password: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
-    Ok(argon2
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| anyhow!("password hashing failed: {e}"))?
-        .to_string())
-}
-
-/// Parse `value` as an argon2id PHC string with usable parameters and a
-/// hash output.
-///
-/// # Errors
-///
-/// Why it isn't one (never echoing `value`, which might be a password).
-fn parse_argon2id(value: &str) -> std::result::Result<PasswordHashString, String> {
-    let hash = PasswordHashString::new(value).map_err(|_| "not a PHC hash string".to_string())?;
-    let parsed = hash.password_hash();
-    if parsed.algorithm != Algorithm::Argon2id.ident() {
-        return Err(format!("algorithm is {}, not argon2id", parsed.algorithm));
-    }
-    Params::try_from(&parsed).map_err(|e| format!("invalid parameters: {e}"))?;
-    if parsed.salt.is_none() || parsed.hash.is_none() {
-        return Err("missing salt or hash".to_string());
-    }
-    Ok(hash)
-}
-
-/// Below these argon2id costs a hash is weaker than OWASP's minimum
-/// recommendations (which trade memory against passes, from 47 MiB × 1 to
-/// 7 MiB × 5): at least 7 MiB, and memory × passes of at least 35 MiB.
-const MIN_MEMORY_KIB: u32 = 7 * 1024;
-/// See [`MIN_MEMORY_KIB`].
-const MIN_MEMORY_TIMES_PASSES_KIB: u64 = 35 * 1024;
+pub use grants::SenderGrants;
+pub use password::hash_password;
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use password::test_hash;
 
 /// How many failed attempts one session may make before AUTH is refused
 /// for the rest of it (without hashing anything).
@@ -168,7 +123,7 @@ impl Logins {
             if user.is_empty() {
                 bail!("line {number}: empty user name");
             }
-            let hash = parse_argon2id(value.trim()).map_err(|why| {
+            let hash = password::parse_argon2id(value.trim()).map_err(|why| {
                 anyhow!(
                     "line {number}: the value for {user:?} is not an argon2id hash ({why}); \
                      generate one with `mailserv hash-password`"
@@ -187,7 +142,7 @@ impl Logins {
             _ => SenderGrants::default(),
         };
         if strict {
-            for user in senders.by_user.keys() {
+            for user in senders.users() {
                 if !hashes.contains_key(user) {
                     bail!("--auth-senders names {user:?}, which has no credentials");
                 }
@@ -196,15 +151,7 @@ impl Logins {
 
         // The dummy shares the first credential's parameters, so an unknown
         // login costs the same as a typical known one.
-        let params = Params::try_from(&first.password_hash())
-            .map_err(|e| anyhow!("unusable argon2 parameters: {e}"))?;
-        let random_password = SaltString::generate(&mut OsRng);
-        let dummy = hash_with(
-            Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
-            random_password.as_str(),
-        )?;
-        let dummy =
-            PasswordHashString::new(&dummy).map_err(|e| anyhow!("dummy hash unparseable: {e}"))?;
+        let dummy = password::dummy_like(&first)?;
         Ok(Logins {
             credentials: hashes,
             dummy,
@@ -217,8 +164,7 @@ impl Logins {
     fn orphaned_grants(&self) -> Vec<String> {
         let mut users: Vec<String> = self
             .senders
-            .by_user
-            .keys()
+            .users()
             .filter(|u| !self.credentials.contains_key(*u))
             .cloned()
             .collect();
@@ -420,20 +366,15 @@ impl AuthConfig {
     }
 
     /// Returns the logins whose hash parameters are below OWASP's minimum
-    /// recommendations (see `MIN_MEMORY_KIB`), sorted, for a warning.
+    /// recommendations (at least 7 MiB of memory, and memory × passes of
+    /// at least 35 MiB), sorted, for a warning.
     /// They still work.
     pub fn weak_hash_users(&self) -> Vec<String> {
         let logins = self.current();
         let mut weak: Vec<String> = logins
             .credentials
             .iter()
-            .filter(|(_, hash)| {
-                Params::try_from(&hash.password_hash()).map_or(true, |p| {
-                    p.m_cost() < MIN_MEMORY_KIB
-                        || u64::from(p.m_cost()) * u64::from(p.t_cost())
-                            < MIN_MEMORY_TIMES_PASSES_KIB
-                })
-            })
+            .filter(|(_, hash)| password::is_weak(hash))
             .map(|(user, _)| user.clone())
             .collect();
         weak.sort_unstable();
@@ -512,129 +453,12 @@ impl AuthConfig {
         let mut users: Vec<String> = logins
             .credentials
             .keys()
-            .filter(|u| !logins.senders.by_user.contains_key(*u))
+            .filter(|u| !logins.senders.has_grant(u))
             .cloned()
             .collect();
         users.sort_unstable();
         users
     }
-}
-
-/// What one login may send as.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Grant {
-    /// Exact addresses, normalized (see [`normalize`]).
-    addresses: HashSet<String>,
-    /// Whole domains (`@example.org` in the spec), lowercased.
-    domains: HashSet<String>,
-}
-
-/// Per-login sender grants, from `--auth-senders`.
-///
-/// Spec: comma-separated `user=grant|grant|...` entries, where a grant is
-/// either an exact address (`alice@example.org`) or a whole domain
-/// (`@example.org`). Example:
-/// `alice=alice@example.org|@example.net,bob=bob@example.org`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SenderGrants {
-    /// Login name -> what that login may send as.
-    by_user: HashMap<String, Grant>,
-}
-
-impl SenderGrants {
-    /// Parse an `--auth-senders` `spec` (format above).
-    ///
-    /// # Errors
-    ///
-    /// An entry without `=` or with an empty user, a grant that has no
-    /// `@` (including an empty grant list), a grant with an implausible
-    /// domain, or a login listed twice.
-    pub fn parse(spec: &str) -> Result<Self> {
-        let mut by_user: HashMap<String, Grant> = HashMap::new();
-        for entry in spec.split(',') {
-            let entry = entry.trim();
-            let Some((user, grants)) = entry.split_once('=') else {
-                bail!("--auth-senders entries must be user=address|@domain, got {entry:?}");
-            };
-            let user = user.trim();
-            if user.is_empty() {
-                bail!("--auth-senders entry {entry:?} has no user");
-            }
-            let mut grant = Grant::default();
-            for item in grants.split('|').map(str::trim) {
-                let Some((local, domain)) = item.rsplit_once('@') else {
-                    bail!(
-                        "--auth-senders grant {item:?} for {user:?} must be an address or @domain"
-                    );
-                };
-                let Some(domain) = domain::normalize_domain(domain) else {
-                    bail!("--auth-senders grant {item:?} for {user:?} has an invalid domain");
-                };
-                if local.is_empty() {
-                    grant.domains.insert(domain);
-                } else {
-                    grant.addresses.insert(normalize(local, &domain));
-                }
-            }
-            if by_user.insert(user.to_string(), grant).is_some() {
-                bail!("--auth-senders lists {user:?} more than once");
-            }
-        }
-        Ok(SenderGrants { by_user })
-    }
-
-    /// May login `user` send as `local@domain`?
-    ///
-    /// Returns `true` when `user` has a grant for the exact address or for
-    /// the whole domain; `false` for an unknown login, an empty
-    /// local-part, or an implausible domain.
-    ///
-    /// The domain is compared case-insensitively (DNS names are). The
-    /// local-part is compared ASCII-case-insensitively too: RFC 5321
-    /// leaves its case to the receiving host, and every hosted mailbox here
-    /// is case-insensitive, so `Alice@` is the same mailbox as `alice@`.
-    /// Being looser here never grants another user's mailbox.
-    pub fn permits(&self, user: &str, local: &str, domain: &str) -> bool {
-        let Some(grant) = self.by_user.get(user) else {
-            return false;
-        };
-        let Some(domain) = domain::normalize_domain(domain) else {
-            return false;
-        };
-        if local.is_empty() {
-            return false;
-        }
-        grant.domains.contains(&domain) || grant.addresses.contains(&normalize(local, &domain))
-    }
-}
-
-/// Returns `local@domain` with `local` ASCII-lowercased. `domain` must
-/// already be normalized ([`domain::normalize_domain`]).
-fn normalize(local: &str, domain: &str) -> String {
-    format!("{}@{domain}", local.to_ascii_lowercase())
-}
-
-/// Split an envelope path address `addr` (`local@domain`, brackets
-/// already removed) at its last `@`.
-///
-/// Returns `(local, domain)`, or `None` for the null sender or an address
-/// with no `@`, an empty local-part or an empty domain.
-pub fn split_address(addr: &str) -> Option<(&str, &str)> {
-    let (local, domain) = addr.rsplit_once('@')?;
-    (!local.is_empty() && !domain.is_empty()).then_some((local, domain))
-}
-
-/// Hash `password` with the cheapest argon2id parameters (8 KiB, 1 pass),
-/// so tests stay fast. Verification uses each hash's own parameters, so
-/// these work everywhere a real hash does.
-#[cfg(any(test, feature = "test-util"))]
-pub(crate) fn test_hash(password: &str) -> String {
-    let params = Params::new(8, 1, 1, None).expect("valid test parameters");
-    hash_with(
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, params),
-        password,
-    )
-    .expect("test hash")
 }
 
 /// A credentials file with one `user:hash` line per `(user, password)`
@@ -649,7 +473,9 @@ pub fn test_credentials(users: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::password::hash_with;
     use super::*;
+    use argon2::{Algorithm, Params, Version};
 
     /// Logins alice, bob and carol (password `pw`) with the grants spec
     /// `senders`.
@@ -933,18 +759,5 @@ mod tests {
 
         let fixed = AuthConfig::from_credentials(&test_credentials(&[("a", "pw")]), None).unwrap();
         assert!(fixed.reload().is_err());
-    }
-
-    #[test]
-    fn split_address_rejects_null_and_empty_parts() {
-        assert_eq!(split_address("a@b.example"), Some(("a", "b.example")));
-        assert_eq!(
-            split_address("\"a@b\"@c.example"),
-            Some(("\"a@b\"", "c.example"))
-        );
-        assert_eq!(split_address(""), None);
-        assert_eq!(split_address("@b.example"), None);
-        assert_eq!(split_address("a@"), None);
-        assert_eq!(split_address("nodomain"), None);
     }
 }

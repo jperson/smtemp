@@ -51,6 +51,7 @@ use std::time::SystemTime;
 use super::{
     AuthorityUnavailable, PolicyMode, Recipient, RecipientResolver, RefusalReason, Resolution,
 };
+use crate::address::split_address;
 
 /// Internal record for one mailbox.
 #[derive(Debug, Clone)]
@@ -107,8 +108,7 @@ impl AuthorityData {
         let mut resolution = self.resolve_policy(address)?;
         if let Resolution::Accept(recipient) = &mut resolution {
             let addr = address.trim().to_ascii_lowercase();
-            recipient.max_message_bytes = addr
-                .rsplit_once('@')
+            recipient.max_message_bytes = split_address(&addr)
                 .and_then(|(_, domain)| self.domain_limits.get(domain).copied());
             recipient.quota_bytes = self.quota_for(&recipient.mailbox);
         }
@@ -125,7 +125,7 @@ impl AuthorityData {
             .get(mailbox)
             .and_then(|m| m.quota_bytes)
             .or_else(|| {
-                let (_, domain) = mailbox.rsplit_once('@')?;
+                let (_, domain) = split_address(mailbox)?;
                 self.domain_quotas.get(domain).copied()
             })
     }
@@ -141,7 +141,7 @@ impl AuthorityData {
     /// [`AuthorityUnavailable`] for an address without `@`.
     fn resolve_policy(&self, address: &str) -> Result<Resolution, AuthorityUnavailable> {
         let addr = address.trim().to_ascii_lowercase();
-        let Some((_, domain)) = addr.rsplit_once('@') else {
+        let Some((_, domain)) = split_address(&addr) else {
             return Err(AuthorityUnavailable(format!(
                 "malformed address {address:?}"
             )));
@@ -307,7 +307,7 @@ const MIN_QUOTA_BYTES: u64 = 1024;
 /// local-part, an invalid domain (an address literal or a name the RCPT
 /// path would refuse), or a component the maildir sink cannot write.
 fn check_catch_all_mailbox(domain: &str, mailbox: &str) -> Result<()> {
-    let Some((local, host)) = mailbox.rsplit_once('@') else {
+    let Some((local, host)) = split_address(mailbox) else {
         anyhow::bail!("domain {domain}: catch-all-mailbox {mailbox:?} has no '@'");
     };
     if local.is_empty() || host.is_empty() {

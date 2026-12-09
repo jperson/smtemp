@@ -137,3 +137,59 @@ pub async fn fetch_public_key(
         .find_map(|txt| DkimKeyRecord::parse(txt.trim()).ok())
         .ok_or(DkimError::NoKeyRecord(name))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    /// DKIM key record tags parse: key type, public key, service type,
+    /// flags, and the hash restriction list.
+    #[test]
+    fn test_parse_key_record() {
+        let key = DkimKeyRecord::parse("v=DKIM1; k=rsa; p=MIIBIjAN; s=email; t=s:y; h=sha256:sha1")
+            .unwrap();
+        assert_eq!(key.version, "DKIM1");
+        assert_eq!(key.key_type, "rsa");
+        assert_eq!(key.public_key, "MIIBIjAN");
+        assert_eq!(key.service, vec!["email"]);
+        assert_eq!(key.flags, vec!["s", "y"]);
+        assert_eq!(key.hashes, vec!["sha256", "sha1"]);
+        assert!(key.permits_email());
+        assert!(key.accepts_hash("sha256"));
+        assert!(!key.accepts_hash("sha512"));
+
+        // Defaults per RFC 6376 Section 3.6.1.
+        let default = DkimKeyRecord::parse("p=abc").unwrap();
+        assert_eq!(default.key_type, "rsa");
+        assert_eq!(default.service, vec!["*"]);
+        assert!(default.hashes.is_empty());
+        assert!(default.accepts_hash("sha256"));
+        assert!(default.version_ok());
+        assert!(default.permits_email());
+        assert!(!default.strict_identity());
+
+        // A missing p= tag is unusable; an empty one means revoked.
+        assert!(DkimKeyRecord::parse("v=DKIM1; k=rsa").is_err());
+        let revoked = DkimKeyRecord::parse("v=DKIM1; p=").unwrap();
+        assert!(strip_fws(&revoked.public_key).is_empty());
+
+        // An unknown version is rejected by verification, not parsing.
+        let bad_version = DkimKeyRecord::parse("v=DKIM2; p=abc").unwrap();
+        assert!(!bad_version.version_ok());
+    }
+
+    /// Fetches protonmail's real DKIM key over DNS-over-TLS. Opt-in, because
+    /// it touches the network.
+    #[tokio::test]
+    #[ignore = "hits live DNS (DoT to 1.1.1.1)"]
+    async fn live_fetch_public_key() {
+        let sig = DkimSignature::parse(
+            "v=1; a=rsa-sha256; b=x; bh=x; d=protonmail.com; s=protonmail3; h=From",
+        )
+        .unwrap();
+        let resolver = DnsClient::new("1.1.1.1".parse().unwrap());
+        let key = fetch_public_key(&resolver, &sig).await.unwrap();
+        assert_eq!(key.key_type, "rsa");
+        assert!(key.public_key.len() > 100, "key material looks truncated");
+    }
+}

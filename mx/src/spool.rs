@@ -41,7 +41,7 @@ pub use disk::DiskSpool;
 pub fn new_queue_id() -> String {
     format!(
         "{:012x}.{}",
-        jiff::Timestamp::now().as_second(),
+        crate::clock::unix_now(),
         Uuid::new_v4().simple()
     )
 }

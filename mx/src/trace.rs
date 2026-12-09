@@ -6,6 +6,7 @@
 //! for all of them and can be sealed as a whole. Each copy's envelope
 //! address is delivery metadata, never part of the message.
 
+use crate::address::split_address;
 use crate::spool::SpoolMeta;
 
 /// Format `ts` (in UTC) as an RFC 5322 date-time for the `Received:`
@@ -135,9 +136,9 @@ pub fn authentication_results(meta: &SpoolMeta) -> String {
     if let Some(spf) = &meta.spf_result {
         let result = spf.as_str();
         let identity = match meta.mail_from.as_deref() {
-            Some(addr) if !addr.is_empty() => addr
-                .rsplit_once('@')
-                .map(|(_, d)| format!("smtp.mailfrom={}", header_token(d))),
+            Some(addr) if !addr.is_empty() => {
+                split_address(addr).map(|(_, d)| format!("smtp.mailfrom={}", header_token(d)))
+            }
             _ => meta
                 .helo
                 .as_deref()

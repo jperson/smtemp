@@ -10,29 +10,12 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use super::UserSession;
+use super::replies::{
+    ALREADY_AUTHENTICATED, AUTH_BUSY, AUTH_FAILED, AUTH_NEEDS_TLS, AUTH_NOT_SUPPORTED,
+    AUTH_SUCCEEDED, AUTH_TOO_MANY_FAILURES, INVALID_BASE64, INVALID_PLAIN, NO_AUTH_IN_PROGRESS,
+    PASSWORD_PROMPT, PLAIN_PROMPT, UNKNOWN_MECHANISM, USERNAME_PROMPT,
+};
 use crate::auth;
-
-/// AUTH refused without checking: this session or its source IP has used
-/// up its failure budget (RFC 4954 §6: temporary authentication failure).
-pub(crate) const AUTH_TOO_MANY_FAILURES: &[u8] =
-    b"454 4.7.0 Too many failed authentication attempts, try again later\r\n";
-
-/// AUTH refused without checking: every password-check slot stayed busy
-/// for [`auth::AUTH_CHECK_WAIT`] (AUDIT P9). Temporary, and counted as no
-/// failure: the client should retry.
-pub(crate) const AUTH_BUSY: &[u8] = b"454 4.7.0 Authentication service busy, try again later\r\n";
-
-/// AUTH on a listener or server that doesn't offer it.
-const AUTH_NOT_SUPPORTED: &[u8] = b"502 5.5.1 Authentication not supported\r\n";
-
-/// A client response that isn't valid base64.
-const INVALID_BASE64: &[u8] = b"501 5.5.2 Invalid base64 data\r\n";
-
-/// The LOGIN prompt for the user name (base64 of `Username:`).
-const USERNAME_PROMPT: &[u8] = b"334 VXNlcm5hbWU6\r\n";
-
-/// The LOGIN prompt for the password (base64 of `Password:`).
-const PASSWORD_PROMPT: &[u8] = b"334 UGFzc3dvcmQ6\r\n";
 
 /// Where an AUTH exchange stands while it waits for the client's next
 /// line (RFC 4954 §4).
@@ -72,12 +55,10 @@ impl UserSession {
         // RFC 8310 Section 2: credentials must not traverse an unencrypted
         // channel; only offer/accept AUTH on an established TLS session.
         if !self.tls_active {
-            return smtp::Control::reject(
-                b"538 5.7.11 Encryption required for requested authentication mechanism\r\n",
-            );
+            return smtp::Control::reject(AUTH_NEEDS_TLS);
         }
         if self.authenticated.is_some() {
-            return smtp::Control::reject(b"503 5.5.1 Already authenticated\r\n");
+            return smtp::Control::reject(ALREADY_AUTHENTICATED);
         }
         let Some(users) = self.cfg.auth.clone() else {
             return smtp::Control::reject(AUTH_NOT_SUPPORTED);
@@ -87,7 +68,7 @@ impl UserSession {
         match (mechanism.to_ascii_uppercase().as_str(), initial) {
             ("PLAIN", None) => {
                 self.auth_exchange = Some(AuthExchange::Plain);
-                smtp::Control::challenge(b"334 \r\n")
+                smtp::Control::challenge(PLAIN_PROMPT)
             }
             ("PLAIN", Some(initial)) => match smtp::decode_b64(initial)
                 .as_deref()
@@ -108,7 +89,7 @@ impl UserSession {
                 }
                 None => smtp::Control::reject(INVALID_BASE64),
             },
-            _ => smtp::Control::reject(b"504 5.5.4 Unrecognized authentication type\r\n"),
+            _ => smtp::Control::reject(UNKNOWN_MECHANISM),
         }
     }
 
@@ -130,7 +111,7 @@ impl UserSession {
         match exchange {
             Some(AuthExchange::Plain) => match smtp::decode_plain(&data) {
                 Some((user, pass)) => self.verify_credentials(&users, &user, &pass).await,
-                None => smtp::Control::reject(b"501 5.5.2 Invalid PLAIN response\r\n"),
+                None => smtp::Control::reject(INVALID_PLAIN),
             },
             Some(AuthExchange::LoginUser) => {
                 let user = String::from_utf8_lossy(&data).into_owned();
@@ -141,7 +122,7 @@ impl UserSession {
                 let pass = String::from_utf8_lossy(&data);
                 self.verify_credentials(&users, &user, &pass).await
             }
-            None => smtp::Control::reject(b"501 5.5.2 No authentication in progress\r\n"),
+            None => smtp::Control::reject(NO_AUTH_IN_PROGRESS),
         }
     }
 
@@ -169,12 +150,12 @@ impl UserSession {
             auth::AuthCheck::Accepted => {
                 self.authenticated = Some(user.to_string());
                 info!(user = %user, "authenticated");
-                smtp::Control::accept(b"235 2.7.0 Authentication successful\r\n")
+                smtp::Control::accept(AUTH_SUCCEEDED)
             }
             auth::AuthCheck::Rejected => {
                 self.auth_failures += 1;
                 info!(user = %user, failures = self.auth_failures, "authentication failed");
-                smtp::Control::reject(b"535 5.7.8 Authentication credentials invalid\r\n")
+                smtp::Control::reject(AUTH_FAILED)
             }
             auth::AuthCheck::Blocked => {
                 warn!(user = %user, "authentication refused: too many failures from this address");

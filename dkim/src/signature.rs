@@ -251,3 +251,128 @@ pub(crate) fn signatures<'a, 'm>(
                 })
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+    use std::time::{Duration, Instant};
+
+    /// Every DKIM-Signature tag parses into the right field, including
+    /// folded `b=` values.
+    #[test]
+    fn test_parse_signature_tags() {
+        let raw = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=protonmail.com; \
+                   s=protonmail3; t=1730510168; x=1730769368; \
+                   bh=evU+ZAhaA7uoDunwy9tpxgyXQlVvxX0ZJTSDyRIcuew=; \
+                   h=Date:To:From:Subject; i=@protonmail.com; b=OcGMbHQ7D6awrQVpP/eSLuPPz8cUpAuPS\r\n\t dXMlV6KdvNXpA==";
+        let sig = DkimSignature::parse(raw).unwrap();
+
+        assert_eq!(sig.version, "1");
+        assert_eq!(sig.algorithm, "rsa-sha256");
+        assert_eq!(sig.header_canon, "relaxed");
+        assert_eq!(sig.body_canon, "relaxed");
+        assert_eq!(sig.domain, "protonmail.com");
+        assert_eq!(sig.selector, "protonmail3");
+        assert_eq!(sig.timestamp, Some(1730510168));
+        assert_eq!(sig.expiry, Some(1730769368));
+        assert_eq!(
+            sig.body_hash,
+            "evU+ZAhaA7uoDunwy9tpxgyXQlVvxX0ZJTSDyRIcuew="
+        );
+        assert_eq!(sig.signed_headers, vec!["Date", "To", "From", "Subject"]);
+        assert_eq!(sig.identity, Some("@protonmail.com"));
+        assert_eq!(
+            sig.key_query_name(),
+            "protonmail3._domainkey.protonmail.com"
+        );
+        // The b= value keeps its folds; strip_fws yields pure base64.
+        assert_eq!(
+            strip_fws(sig.signature),
+            "OcGMbHQ7D6awrQVpP/eSLuPPz8cUpAuPSdXMlV6KdvNXpA=="
+        );
+    }
+
+    /// Malformed signature tag lists are rejected: wrong version,
+    /// missing required tags, empty `h=`; `c=` with only the header
+    /// algorithm defaults the body algorithm to simple.
+    #[test]
+    fn test_parse_rejects_missing_and_invalid_tags() {
+        assert!(DkimSignature::parse("v=2; a=rsa-sha256; b=x; bh=x; d=d; s=s; h=From").is_err());
+        assert!(DkimSignature::parse("a=rsa-sha256; b=x; bh=x; d=d; s=s; h=From").is_err());
+        assert!(DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=d; s=s; h=").is_err());
+        // c= with only the header algorithm defaults the body to simple.
+        let sig = DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=d; s=s; h=From; c=relaxed")
+            .unwrap();
+        assert_eq!((sig.header_canon, sig.body_canon), ("relaxed", "simple"));
+    }
+
+    /// RFC 6376 section 3.2: a tag that occurs twice invalidates the whole
+    /// tag list, in a signature (where two `d=` could be read differently)
+    /// and in a key record.
+    #[test]
+    fn duplicate_tags_invalidate_the_tag_list() {
+        let sig = "v=1; a=rsa-sha256; d=good.example; s=s; h=From; bh=x; b=y; d=evil.example";
+        assert_eq!(
+            DkimSignature::parse(sig).unwrap_err(),
+            DkimError::DuplicateTag("d".into())
+        );
+        assert!(
+            DkimSignature::parse("v=1; a=rsa-sha256; d=good.example; s=s; h=From; bh=x; b=y")
+                .is_ok()
+        );
+        assert_eq!(
+            DkimKeyRecord::parse("v=DKIM1; k=rsa; p=AAAA; p=BBBB").unwrap_err(),
+            DkimError::DuplicateTag("p".into())
+        );
+    }
+
+    // Bounded work over attacker-chosen structure: tag lists and body line
+    // structure cost time and memory linear in the bytes, never per pair
+    // of tags or per line allocated.
+
+    /// A signature with tens of thousands of distinct tags parses in
+    /// linear time (the duplicate-tag check was a list scan per tag:
+    /// 64,000 tags took 4.7 s in a release build).
+    #[test]
+    fn many_tags_parse_in_linear_time() {
+        let mut raw = String::from("v=1; a=rsa-sha256; d=d; s=s; h=From; bh=x; b=x");
+        for i in 0..200_000 {
+            raw.push_str(&format!("; t{i}=x"));
+        }
+        let started = Instant::now();
+        assert!(DkimSignature::parse(&raw).is_ok());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // A duplicate anywhere is still found.
+        raw.push_str("; t7=y");
+        assert_eq!(
+            DkimSignature::parse(&raw),
+            Err(DkimError::DuplicateTag("t7".to_string()))
+        );
+    }
+
+    /// `d=`, `s=` and `i=` longer than a DNS name (or an address) can be
+    /// make the signature invalid: they would only be copied, unbounded,
+    /// into headers, metadata and logs.
+    #[test]
+    fn name_tags_are_bounded() {
+        let sig = |d: &str, s: &str, i: &str| {
+            DkimSignature::parse(&format!(
+                "v=1; a=rsa-sha256; d={d}; s={s}; i={i}; h=From; bh=x; b=x"
+            ))
+            .map(|_| ())
+        };
+        let longest = format!("{}.example", "a".repeat(MAX_DNS_NAME_LEN - 8));
+        assert_eq!(longest.len(), MAX_DNS_NAME_LEN);
+        let at = |d: &str| format!("u@{d}");
+        assert_eq!(sig(&longest, &longest, &at(&longest)), Ok(()));
+        let over = format!("a{longest}");
+        assert_eq!(sig(&over, "s", &at("x")), Err(DkimError::InvalidTag("d")));
+        assert_eq!(sig("x", &over, &at("x")), Err(DkimError::InvalidTag("s")));
+        let long_i = format!("{}@{longest}", "u".repeat(65));
+        assert_eq!(sig("x", "s", &long_i), Err(DkimError::InvalidTag("i")));
+    }
+}

@@ -443,3 +443,268 @@ async fn connect(endpoint: &str, config: &Arc<ClientConfig>) -> Result<DotStream
         .await
         .context("TLS handshake with DNS resolver failed")
 }
+#[cfg(test)]
+mod tests {
+    use crate::fixtures::mock_a;
+    use crate::*;
+
+    /// `--resolver-ca`: extra roots are added to the
+    /// public webpki set, never substituted for it, so public DoT
+    /// resolvers keep verifying when a private CA is configured.
+    #[test]
+    fn extra_roots_are_added_to_the_public_roots() {
+        let public = webpki_roots::TLS_SERVER_ROOTS.len();
+        assert_eq!(root_store(&[]).unwrap().len(), public);
+
+        let private = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .cert
+            .der()
+            .clone();
+        assert_eq!(root_store(&[private]).unwrap().len(), public + 1);
+
+        // Bytes that are not a certificate are refused, not ignored.
+        let garbage = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(root_store(&[garbage]).is_err());
+    }
+
+    /// An invalid name is refused before anything touches the
+    /// network: no capacity, no connection, an `InvalidName` error.
+    #[tokio::test]
+    async fn invalid_names_are_refused_without_a_query() {
+        let client = DnsClient::with_timeout("127.0.0.1".parse().unwrap(), Duration::from_secs(30));
+        let started = Instant::now();
+        for bad in [
+            format!("{}.example.com", "s".repeat(70)),
+            "a..b.example".to_string(),
+            String::new(),
+        ] {
+            let err = client.query(&bad, 16).await.unwrap_err();
+            assert!(matches!(err, QueryError::InvalidName(_)), "{err}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let stats = client.stats();
+        assert_eq!(stats.connects, 0, "nothing may be sent for an invalid name");
+        assert_eq!(stats.queries, 0);
+    }
+
+    /// The name is normalized once, so `a.test.` and `a.test` are one
+    /// cache entry, and the trailing-dot form encodes correctly (not as an
+    /// empty label).
+    #[tokio::test]
+    async fn trailing_dot_names_share_the_cache_entry() {
+        use std::sync::atomic::Ordering;
+        let mock = mock_a(None).await;
+        let client = mock.client(Duration::from_secs(5));
+        client.query("a.test.", 1).await.unwrap();
+        client.query(" A.test ", 1).await.unwrap();
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(client.stats().cache_hits, 1);
+    }
+
+    /// A resolver with a private (here self-signed) certificate is
+    /// refused by default and trusted once its CA is added.
+    #[tokio::test]
+    async fn extra_root_trusts_a_private_resolver() {
+        let mock = mock_a(None).await;
+        let endpoint = mock.endpoint();
+        let client = |config| {
+            DnsClient::with_config(
+                "127.0.0.1".parse().unwrap(),
+                config,
+                Duration::from_secs(5),
+                Some(endpoint.clone()),
+            )
+        };
+
+        // Public roots only: the private certificate does not verify.
+        let err = client(default_client_config())
+            .query("a.test", 1)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("TLS handshake"),
+            "expected a TLS verification failure, got {err:#}"
+        );
+
+        // With the CA added, the same resolver is trusted.
+        let trusted = client(default_client_config())
+            .with_extra_roots(std::slice::from_ref(&mock.cert))
+            .unwrap();
+        let resp = trusted.query("a.test", 1).await.unwrap();
+        assert!(matches!(
+            resp.answers.first().map(|a| &a.rdata),
+            Some(QType::A(_))
+        ));
+    }
+
+    /// Reuse and caching against a real DoT endpoint: repeated
+    /// identical queries hit the cache (no wire query), distinct
+    /// queries reuse one connection, and a server-dropped connection
+    /// is transparently re-established with the query retried.
+    #[tokio::test]
+    async fn reuses_connections_and_caches_results() {
+        use std::sync::atomic::Ordering;
+
+        let mock = mock_a(Some(2)).await;
+        let client = mock.client(Duration::from_secs(5));
+
+        // First query: one connection, one wire query.
+        let answer = client.query("a.test", 1).await.unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(answer.answers.first().map(|a| &a.rdata), Some(QType::A(_))),
+            "expected an A answer"
+        );
+
+        // Identical query: served from the cache, nothing on the wire.
+        client.query("a.test", 1).await.unwrap();
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 1);
+
+        // Distinct query: same connection (no new handshake).
+        client.query("b.test", 1).await.unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 2);
+
+        // The server drops the connection after the second query; the
+        // next query must transparently reconnect and succeed.
+        client.query("c.test", 1).await.unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 3);
+
+        // And the new connection is itself reused.
+        client.query("d.test", 1).await.unwrap();
+        assert_eq!(mock.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.queries.load(Ordering::SeqCst), 4);
+
+        // Metrics mirror what happened: 5 queries, 1 cache hit, 2
+        // connections, 4 answered exchanges, nothing left in flight. The
+        // reader task normally sees the server's close as EOF before
+        // c.test is sent, so c.test reconnects without a failed attempt;
+        // if c.test wins that race it fails once and retries. Either way
+        // at most one attempt fails.
+        let stats = client.stats();
+        assert!(stats.exchange_errors <= 1, "{stats:?}");
+        assert_eq!(
+            stats,
+            DnsStatsSnapshot {
+                queries: 5,
+                cache_hits: 1,
+                connects: 2,
+                connect_failures: 0,
+                exchanges_ok: 4,
+                exchange_errors: stats.exchange_errors,
+                timeouts: 0,
+                late_replies: 0,
+                waits: 0,
+                wait_total_us: 0,
+                wait_max_us: 0,
+                waiting: 0,
+                in_flight: 0,
+                peak_in_flight: 1,
+            }
+        );
+    }
+
+    /// A slow lookup (e.g. an attacker-published
+    /// record whose authoritative server never answers) must not stall
+    /// unrelated lookups. The mock answers names starting with "slow"
+    /// after 1.5 s and everything else immediately; a fast query issued
+    /// while the slow one is in flight completes on another pooled
+    /// connection without waiting.
+    #[tokio::test]
+    async fn slow_lookup_does_not_block_other_lookups() {
+        let (acceptor, cert_der) = testing::self_signed_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    while let Ok(len) = tls.read_u16().await {
+                        let mut buf = vec![0; usize::from(len)];
+                        if tls.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let Ok((_, query)) = DnsMessage::from_bytes(&buf) else {
+                            return;
+                        };
+                        let name: String = query
+                            .questions
+                            .first()
+                            .map(|q| String::from(&q.name))
+                            .unwrap_or_default();
+                        if name.starts_with("slow") {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                        }
+                        let mut resp =
+                            DnsMessage::new(query.header.transaction_id, query.questions.clone());
+                        resp.header.qr = 1;
+                        let bytes = resp.to_vec().unwrap();
+                        if tls.write_u16(bytes.len() as u16).await.is_err()
+                            || tls.write_all(&bytes).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let config = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let client = Arc::new(DnsClient::with_config(
+            "127.0.0.1".parse().unwrap(),
+            config,
+            Duration::from_secs(5),
+            Some(format!("127.0.0.1:{}", addr.port())),
+        ));
+
+        let slow = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.query("slow.test", 1).await }
+        });
+        // Let the slow query take its connection first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = Instant::now();
+        client.query("fast.test", 1).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "fast lookup waited {:?} behind the slow one",
+            started.elapsed()
+        );
+        slow.await.unwrap().unwrap();
+
+        // Both queries were in flight at once; nothing is left over.
+        let stats = client.stats();
+        assert_eq!(stats.peak_in_flight, 2);
+        assert_eq!(stats.in_flight, 0);
+        assert_eq!(stats.waiting, 0);
+        assert_eq!(stats.waits, 0, "a free slot existed, so nobody waited");
+        client.reset_peaks();
+        assert_eq!(client.stats().peak_in_flight, 0);
+
+        // Cancellation: a query whose future is dropped mid-exchange must
+        // not leave the in-flight gauge raised (the gauges use drop
+        // guards).
+        let cancelled = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.query("slow2.test", 1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.stats().in_flight, 1);
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(client.stats().in_flight, 0);
+    }
+}

@@ -21,7 +21,7 @@ use crate::spool::SpoolRcpt;
 mod maildir;
 mod routing;
 
-pub use maildir::{MaildirSink, spawn_debris_sweep, sweep_sink_debris};
+pub use maildir::{MaildirSink, spawn_debris_sweep};
 pub use routing::RoutingSink;
 
 /// The future a [`DeliverySink`] method returns: boxed, so the trait can

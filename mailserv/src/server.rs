@@ -2,7 +2,7 @@
 //! privilege drop, the accept loop and its connection limits, signal
 //! handling (graceful shutdown, and SIGHUP for the reload hooks it is
 //! given), and [`handle_connection`], which drives one session over its
-//! connection. It runs any [`SmtpSession`](smtp::SmtpSession), made for
+//! connection. It runs any [`smtp::SmtpSession`], made for
 //! each connection by the closure given to [`Server::run`]; it doesn't
 //! build sessions, open stores or load credentials itself, and knows
 //! nothing of the policy (`mx`).
@@ -480,7 +480,7 @@ where
         let connection = smtp::Connection {
             peer,
             mode,
-            starttls_available: acceptor.is_some() && mode != ListenerMode::Submissions,
+            starttls_available: acceptor.is_some() && !mode.implicit_tls(),
             deadline: Some(deadline),
             shutdown: shutdown_rx.clone(),
         };
@@ -700,10 +700,13 @@ pub(crate) fn canonical_peer(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(peer.ip().to_canonical(), peer.port())
 }
 
-/// Serve the connection `stream`, which arrived on a `mode` listener,
-/// with the TLS configuration `acceptor`. Each read may take at most
-/// `max_read_ms`; `cfg` configures the session. The session record is
-/// logged when the connection ends.
+/// Serve the connection `stream` from `peer`, which arrived on a `mode`
+/// listener, with `session` as its policy and the TLS configuration
+/// `acceptor`. Each read may take at most `max_read_ms`; `domain` (this
+/// server's name) is handed to the protocol loop. The session's
+/// [`SmtpSession::closed`] runs once the protocol loop has finished, but
+/// not after a failed TLS handshake or an I/O error (its documented
+/// contract).
 ///
 /// On an implicit-TLS listener ([`ListenerMode::Submissions`]) the TLS
 /// handshake comes first and the whole session runs over TLS. Otherwise
@@ -713,9 +716,8 @@ pub(crate) fn canonical_peer(peer: SocketAddr) -> SocketAddr {
 ///
 /// # Errors
 ///
-/// The peer address is unavailable, an implicit-TLS listener has no
-/// acceptor, the protocol loop fails (I/O error), or the session record
-/// cannot be serialized.
+/// An implicit-TLS listener has no acceptor, or the protocol loop fails
+/// (an I/O error).
 pub(crate) async fn handle_connection<S: SmtpSession + Send>(
     stream: TcpStream,
     acceptor: Option<Arc<TlsAcceptor>>,
@@ -725,7 +727,7 @@ pub(crate) async fn handle_connection<S: SmtpSession + Send>(
     mut session: S,
     domain: &str,
 ) -> Result<()> {
-    let implicit_tls = mode == ListenerMode::Submissions;
+    let implicit_tls = mode.implicit_tls();
     let mut session_state = smtp::SessionState::default();
 
     if implicit_tls {
@@ -882,7 +884,7 @@ mod tests {
                 let connection = smtp::Connection {
                     peer: canonical_peer(peer),
                     mode,
-                    starttls_available: acceptor.is_some() && mode != ListenerMode::Submissions,
+                    starttls_available: acceptor.is_some() && !mode.implicit_tls(),
                     deadline,
                     shutdown: no_shutdown(),
                 };

@@ -6,6 +6,7 @@
 //! an internet-facing server.
 
 use super::{AuthorityUnavailable, Recipient, RecipientResolver, Resolution};
+use crate::address::split_address;
 
 /// The fallback authority: every local-part at a hosted domain is
 /// accepted and routes to itself, with no user or key. Used when no
@@ -37,7 +38,7 @@ impl RecipientResolver for StaticAuthority {
 
     fn resolve(&self, address: &str) -> Result<Resolution, AuthorityUnavailable> {
         let addr = address.trim().to_ascii_lowercase();
-        let Some((_, domain)) = addr.rsplit_once('@') else {
+        let Some((_, domain)) = split_address(&addr) else {
             return Err(AuthorityUnavailable(format!(
                 "malformed address {address:?}"
             )));

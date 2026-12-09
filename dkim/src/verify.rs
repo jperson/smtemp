@@ -349,3 +349,437 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::fixtures::parsed;
+    use crate::*;
+    use mailparse::parse_raw_message;
+    use rsa::pkcs8::EncodePublicKey as _;
+    use rsa::signature::{SignatureEncoding as _, Signer as _};
+
+    /// RFC 6376 Section 3.6.1 AUID alignment: `i=` equal to or a
+    /// subdomain of `d=` aligns, unless the key record sets `t=s`.
+    #[test]
+    fn test_auid_matching() {
+        let key = DkimKeyRecord::parse("v=DKIM1; p=abc").unwrap();
+        let parse_i = |i: &'static str| DkimSignature::parse(i).unwrap();
+
+        let sub =
+            parse_i("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From; i=@sub.example.org");
+        let same =
+            parse_i("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From; i=@example.org");
+        let upper =
+            parse_i("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From; i=user@EXAMPLE.ORG");
+        let other =
+            parse_i("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From; i=@other.net");
+        let prefix =
+            parse_i("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From; i=@notexample.org");
+
+        assert!(auid_matches(&sub, &key)); // subdomain
+        assert!(auid_matches(&same, &key)); // exact
+        assert!(auid_matches(&upper, &key)); // case-insensitive
+        assert!(!auid_matches(&other, &key));
+        assert!(!auid_matches(&prefix, &key)); // no prefix match
+
+        // t=s: the AUID domain must equal d= exactly.
+        let strict = DkimKeyRecord::parse("v=DKIM1; p=abc; t=s").unwrap();
+        assert!(!auid_matches(&sub, &strict));
+        assert!(auid_matches(&same, &strict));
+
+        // No i= tag: always aligned.
+        let no_i = DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=s; h=From")
+            .unwrap();
+        assert!(auid_matches(&no_i, &key));
+    }
+
+    /// The `x=` expiry comparison: exactly at the timestamp is not yet
+    /// expired, one second later is.
+    #[test]
+    fn test_expiry() {
+        let sig =
+            DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=d; s=s; h=From; x=1000").unwrap();
+        assert!(is_expired(&sig, 1001));
+        assert!(!is_expired(&sig, 1000)); // x= == now is not yet expired
+        assert!(!is_expired(&sig, 999));
+
+        let no_x = DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=d; s=s; h=From").unwrap();
+        assert!(!is_expired(&no_x, u64::MAX));
+    }
+
+    /// RSA end-to-end: sign the test message's DKIM-Signature with a
+    /// generated RSA key, publish the matching key record, and verify -
+    /// the full RFC 6376 verification path.
+    #[test]
+    fn rsa_sign_and_verify_end_to_end() {
+        use rsa::pkcs1v15::SigningKey;
+        use rsa::pkcs8::EncodePublicKey as _;
+        use rsa::signature::Signer;
+
+        let mut rng = rand_core::OsRng;
+        let private = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public_der = private.to_public_key().to_public_key_der().unwrap();
+        let key = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=rsa; p={}",
+            BASE64_STANDARD.encode(public_der.as_bytes())
+        ))
+        .unwrap();
+
+        let template = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.org; s=sel1;\r\n\th=From:Subject; bh=PLACEHOLDER_BH; b=PLACEHOLDER_SIG\r\nFrom: Test Sender <test@example.org>\r\nSubject: Sign test\r\n\r\nTest body.\r\n";
+
+        // 1. Compute the real body hash and splice it in (the bh= tag is
+        //    itself signed, so it must be final before signing).
+        let step0 = parse_raw_message(template.as_bytes()).unwrap();
+        let sig0 = &find_signatures(&step0)[0].signature;
+        let bh = body_hash(&step0, sig0).unwrap();
+        let step1 = template.replace("PLACEHOLDER_BH", &bh);
+
+        // 2. Build the signed header data. The b= value is deleted from the
+        //    data, so the placeholder never enters the signature.
+        let msg1 = parse_raw_message(step1.as_bytes()).unwrap();
+        let parsed1 = &find_signatures(&msg1)[0];
+        let data = signed_header_data(&msg1, &parsed1.signature, parsed1.header).unwrap();
+
+        // 3. Sign and splice the signature in.
+        let signing_key: SigningKey<rsa::sha2::Sha256> = SigningKey::new(private);
+        let signature = signing_key.sign(&data);
+        let sig_bytes: Box<[u8]> = signature.into();
+        let final_message = step1.replace("PLACEHOLDER_SIG", &BASE64_STANDARD.encode(sig_bytes));
+
+        // 4. Verify the intact message.
+        let final_bytes = final_message.as_bytes().to_vec();
+        let msg = parse_raw_message(&final_bytes).unwrap();
+        let parsed = &find_signatures(&msg)[0];
+        let result = verify_with_key(&msg, parsed, &key, 0);
+        assert!(result.body_hash_ok, "body hash should match");
+        assert!(result.signature_ok, "signature should verify");
+        assert_eq!(result.error, None);
+
+        // 5. Tampered signed header: body hash still matches, signature
+        //    fails.
+        let tampered_hdr = final_message.replace("Sign test", "Sign test!");
+        let msg2 = parse_raw_message(tampered_hdr.as_bytes()).unwrap();
+        let parsed2 = &find_signatures(&msg2)[0];
+        let r2 = verify_with_key(&msg2, parsed2, &key, 0);
+        assert!(r2.body_hash_ok);
+        assert!(!r2.signature_ok);
+
+        // 6. Tampered body: body hash fails, but the signature still
+        //    verifies — it covers the bh= tag as written, not the body.
+        //    Overall DKIM verdict must require BOTH to pass.
+        let tampered_body = final_message.replace("Test body.", "Test body tampered.");
+        let msg3 = parse_raw_message(tampered_body.as_bytes()).unwrap();
+        let parsed3 = &find_signatures(&msg3)[0];
+        let r3 = verify_with_key(&msg3, parsed3, &key, 0);
+        assert!(!r3.body_hash_ok);
+        assert!(r3.signature_ok);
+    }
+
+    /// Ed25519 end-to-end (RFC 8463): sign with a generated Ed25519
+    /// key and verify through the same path.
+    #[test]
+    fn ed25519_sign_and_verify_end_to_end() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        // A fixed seed: the test only needs a stable, deterministic key.
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=ed25519; p={}",
+            BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes())
+        ))
+        .unwrap();
+
+        let template = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.org; s=sel1;\r\n\th=From:Subject; bh=PLACEHOLDER_BH; b=PLACEHOLDER_SIG\r\nFrom: Ed Example <ed@example.org>\r\nSubject: Ed sign test\r\n\r\nEd test body.\r\n";
+
+        let step0 = parse_raw_message(template.as_bytes()).unwrap();
+        let sig0 = &find_signatures(&step0)[0].signature;
+        let bh = body_hash(&step0, sig0).unwrap();
+        let step1 = template.replace("PLACEHOLDER_BH", &bh);
+
+        let msg1 = parse_raw_message(step1.as_bytes()).unwrap();
+        let parsed1 = &find_signatures(&msg1)[0];
+        let data = signed_header_data(&msg1, &parsed1.signature, parsed1.header).unwrap();
+
+        // RFC 8463: PureEdDSA over the SHA-256 digest of the canonicalized
+        // signed header data.
+        let signature = signing_key.sign(Sha256::digest(&data).as_slice());
+        let final_message = step1.replace(
+            "PLACEHOLDER_SIG",
+            &BASE64_STANDARD.encode(signature.to_bytes()),
+        );
+
+        // Positive: intact message verifies.
+        let final_bytes = final_message.as_bytes().to_vec();
+        let msg = parse_raw_message(&final_bytes).unwrap();
+        let parsed = &find_signatures(&msg)[0];
+        let result = verify_with_key(&msg, parsed, &key, 0);
+        assert!(result.body_hash_ok, "body hash should match");
+        assert!(result.signature_ok, "signature should verify");
+        assert_eq!(result.error, None);
+
+        // Negative: tampered signed header fails verification.
+        let tampered = final_message.replace("Ed sign test", "Ed sign test!");
+        let msg2 = parse_raw_message(tampered.as_bytes()).unwrap();
+        let parsed2 = &find_signatures(&msg2)[0];
+        let r2 = verify_with_key(&msg2, parsed2, &key, 0);
+        assert!(r2.body_hash_ok);
+        assert!(!r2.signature_ok);
+
+        // Negative: an Ed25519 key must not verify via an RSA key record.
+        let wrong_type = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=rsa; p={}",
+            BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes())
+        ))
+        .unwrap();
+        let r3 = verify_with_key(&msg, parsed, &wrong_type, 0);
+        assert!(!r3.signature_ok);
+        assert_eq!(
+            r3.error,
+            Some(DkimError::KeyTypeMismatch {
+                signature: "ed25519".into(),
+                key: "rsa".into()
+            }),
+            "refused before any cryptography (RFC 6376 section 6.1.2)"
+        );
+    }
+
+    /// A signature made by a different key must not verify: the body
+    /// hash may match, the signature must not.
+    #[test]
+    fn verify_rejects_mismatched_key() {
+        use rsa::pkcs8::EncodePublicKey as _;
+
+        // A DIFFERENT key than the one that signed: the signature must not
+        // verify.
+        let mut rng = rand_core::OsRng;
+        let other = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let other_der = other.to_public_key().to_public_key_der().unwrap();
+        let wrong_key = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=rsa; p={}",
+            BASE64_STANDARD.encode(other_der.as_bytes())
+        ))
+        .unwrap();
+
+        let msg = parsed();
+        let parsed = &find_signatures(&msg)[0];
+        let result = verify_with_key(&msg, parsed, &wrong_key, 0);
+        assert!(!result.signature_ok);
+    }
+
+    /// No matter how many signature headers a message carries, at most MAX_SIGNATURES are evaluated (each one
+    /// costs a DNS lookup, a body hash, and a public-key operation). The
+    /// resolver points at a closed local port, so every key lookup fails
+    /// fast and offline.
+    #[tokio::test]
+    async fn signature_count_is_capped() {
+        let mut raw = Vec::new();
+        for i in 0..50 {
+            raw.extend_from_slice(
+                format!(
+                    "DKIM-Signature: v=1; a=rsa-sha256; d=d{i}.invalid; s=s; h=From; bh=AAAA; b=AAAA\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        raw.extend_from_slice(b"From: a@example.org\r\n\r\nbody\r\n");
+
+        let resolver = DnsClient::with_timeout(
+            "127.0.0.1".parse().unwrap(),
+            std::time::Duration::from_millis(500),
+        );
+        let results = verify_dkim(&raw, &resolver).await;
+        assert_eq!(results.len(), MAX_SIGNATURES);
+        // The topmost signatures are the ones evaluated.
+        assert_eq!(results[0].signature.domain, "d0.invalid");
+    }
+
+    /// Sign `template` (with `PLACEHOLDER_BH`/`PLACEHOLDER_SIG` in its
+    /// DKIM-Signature) with a fresh Ed25519 key; returns the signed bytes
+    /// and the matching key record.
+    fn ed25519_signed(template: &[u8]) -> (Vec<u8>, DkimKeyRecord) {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        fn replace(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+            let at = hay.windows(from.len()).position(|w| w == from).unwrap();
+            [&hay[..at], to, &hay[at + from.len()..]].concat()
+        }
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=ed25519; p={}",
+            BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes())
+        ))
+        .unwrap();
+
+        let step0 = parse_raw_message(template).unwrap();
+        let bh = body_hash(&step0, &find_signatures(&step0)[0].signature).unwrap();
+        let step1 = replace(template, b"PLACEHOLDER_BH", bh.as_bytes());
+        let msg1 = parse_raw_message(&step1).unwrap();
+        let parsed1 = &find_signatures(&msg1)[0];
+        let data = signed_header_data(&msg1, &parsed1.signature, parsed1.header).unwrap();
+        let signature = signing_key.sign(Sha256::digest(&data).as_slice());
+        let signed = replace(
+            &step1,
+            b"PLACEHOLDER_SIG",
+            BASE64_STANDARD.encode(signature.to_bytes()).as_bytes(),
+        );
+        (signed, key)
+    }
+
+    /// DKIM works on the raw view, so a signed message whose headers the
+    /// typed grammar rejects — non-UTF-8 bytes, or comments nested past
+    /// mailparse's bound — still verifies, and deep nesting never reaches
+    /// the recursive grammar at all.
+    #[test]
+    fn verifies_messages_the_typed_parser_rejects() {
+        let deep = format!("{}{}", "(".repeat(100_000), ")".repeat(100_000));
+        let templates: [Vec<u8>; 2] = [
+            b"DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.org; s=sel1; h=From:Subject; bh=PLACEHOLDER_BH; b=PLACEHOLDER_SIG\r\nFrom: ed@example.org\r\nSubject: caf\xe9\r\n\r\nbody\r\n".to_vec(),
+            format!("DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.org; s=sel1; h=From:Received; bh=PLACEHOLDER_BH; b=PLACEHOLDER_SIG\r\nReceived: {deep}a@b\r\nFrom: ed@example.org\r\n\r\nbody\r\n").into_bytes(),
+        ];
+        for template in templates {
+            assert!(mailparse::parse_message(&template).is_err());
+            let (signed, key) = ed25519_signed(&template);
+            // On a worker-sized stack, as in the server.
+            let ok = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let msg = parse_raw_message(&signed).unwrap();
+                    let parsed = &find_signatures(&msg)[0];
+                    let r = verify_with_key(&msg, parsed, &key, 0);
+                    r.body_hash_ok && r.signature_ok
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(ok, "signature should verify");
+        }
+    }
+
+    // Verifier policy: weak keys, partial-body `l=`, and signatures that
+    // don't sign From. Each is tested by genuinely signing a message, then
+    // attacking it.
+
+    /// RSA-sign `template` (with `BH`/`SIG` placeholders) using a fresh key
+    /// of `bits`; returns the signed message and the key record.
+    fn rsa_signed(template: &str, bits: usize) -> (Vec<u8>, DkimKeyRecord) {
+        let private = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, bits).unwrap();
+        let der = private.to_public_key().to_public_key_der().unwrap();
+        let key = DkimKeyRecord::parse(&format!(
+            "v=DKIM1; k=rsa; p={}",
+            BASE64_STANDARD.encode(der.as_bytes())
+        ))
+        .unwrap();
+        let m0 = parse_raw_message(template.as_bytes()).unwrap();
+        let bh = body_hash(&m0, &find_signatures(&m0)[0].signature).unwrap();
+        let step1 = template.replace("BH", &bh);
+        let m1 = parse_raw_message(step1.as_bytes()).unwrap();
+        let p = &find_signatures(&m1)[0];
+        let data = signed_header_data(&m1, &p.signature, p.header).unwrap();
+        let signer: rsa::pkcs1v15::SigningKey<rsa::sha2::Sha256> =
+            rsa::pkcs1v15::SigningKey::new(private);
+        let sig = BASE64_STANDARD.encode(signer.sign(&data).to_vec());
+        (step1.replace("SIG", &sig).into_bytes(), key)
+    }
+
+    fn verify(msg: &[u8], key: &DkimKeyRecord) -> DkimResult<'static> {
+        let msg: &'static [u8] = Box::leak(msg.to_vec().into_boxed_slice());
+        let m: &'static RawMessage<'static> = Box::leak(Box::new(parse_raw_message(msg).unwrap()));
+        let p = &find_signatures(m)[0];
+        verify_with_key(m, p, key, 0)
+    }
+
+    const SIGNED: &str = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=victim.example; s=s; h=From:Subject; bh=BH; b=SIG\r\nFrom: ceo@victim.example\r\nSubject: hi\r\n\r\nhello\r\n";
+
+    /// `verify_with_keys` pairs each signature with its lookup from
+    /// `fetch_keys` order: a fetched key verifies, a failed lookup records
+    /// its error (with the body hash still checked), and a missing lookup
+    /// means no result.
+    #[test]
+    fn verify_with_keys_pairs_signatures_with_lookups() {
+        let (msg, key) = rsa_signed(SIGNED, 1024);
+        let ok = verify_with_keys(&msg, &[Ok(key)], 0);
+        assert_eq!(ok.len(), 1);
+        assert!(
+            ok[0].signature_ok && ok[0].body_hash_ok,
+            "{:?}",
+            ok[0].error
+        );
+
+        let failed = verify_with_keys(
+            &msg,
+            &[Err(DkimError::NoKeyRecord(
+                "s._domainkey.victim.example".into(),
+            ))],
+            0,
+        );
+        assert!(!failed[0].signature_ok);
+        assert!(failed[0].body_hash_ok, "the body hash is still checked");
+        assert_eq!(
+            failed[0].error,
+            Some(DkimError::NoKeyRecord("s._domainkey.victim.example".into()))
+        );
+
+        assert!(verify_with_keys(&msg, &[], 0).is_empty());
+    }
+
+    /// RFC 8301: a 512-bit key never verifies; 1024 bits does.
+    #[test]
+    fn weak_rsa_keys_are_refused() {
+        let (msg, key) = rsa_signed(SIGNED, 512);
+        let r = verify(&msg, &key);
+        assert!(!r.signature_ok);
+        assert!(
+            matches!(r.error, Some(DkimError::WeakKey(512))),
+            "{:?}",
+            r.error
+        );
+
+        let (msg, key) = rsa_signed(SIGNED, 1024);
+        assert!(verify(&msg, &key).signature_ok);
+    }
+
+    /// `l=`: content appended past the signed length must not verify, and
+    /// an `l=` covering exactly the body still does.
+    #[test]
+    fn partial_body_signatures_never_verify() {
+        let template = SIGNED.replace("s=s;", "s=s; l=7;");
+        let (msg, key) = rsa_signed(&template, 1024);
+        assert!(
+            verify(&msg, &key).signature_ok,
+            "l= equal to the body length"
+        );
+
+        let mut tampered = msg.clone();
+        tampered.extend_from_slice(b"ATTACKER: wire money to 1234\r\n");
+        let r = verify(&tampered, &key);
+        assert!(!r.signature_ok, "appended content must not verify");
+        assert!(
+            matches!(r.error, Some(DkimError::PartialBody)),
+            "{:?}",
+            r.error
+        );
+
+        // l= longer than the body is invalid too (RFC 6376 §3.5).
+        let template = SIGNED
+            .replace("s=s;", "s=s; l=7;")
+            .replace("hello\r\n", "hi\r\n");
+        let m0 = parse_raw_message(template.as_bytes()).unwrap();
+        let sig = &find_signatures(&m0)[0].signature;
+        assert!(!covers_whole_body(&m0, sig));
+    }
+
+    /// RFC 6376 §6.1.1: a signature that doesn't sign From is ignored, so
+    /// swapping From on a genuinely signed message can't pass.
+    #[test]
+    fn signatures_must_sign_from() {
+        assert!(matches!(
+            DkimSignature::parse("v=1; a=rsa-sha256; d=d; s=s; bh=x; b=x; h=Subject:To"),
+            Err(DkimError::InvalidTag("h"))
+        ));
+        let swapped = b"DKIM-Signature: v=1; a=rsa-sha256; d=victim.example; s=s; h=Subject; bh=x; b=x\r\nFrom: CEO <ceo@victim.example>\r\nSubject: hi\r\n\r\nhello\r\n";
+        let m = parse_raw_message(swapped).unwrap();
+        assert!(find_signatures(&m).is_empty(), "the signature is ignored");
+        assert!(DkimSignature::parse("v=1; a=rsa-sha256; d=d; s=s; bh=x; b=x; h=FROM:to").is_ok());
+    }
+}

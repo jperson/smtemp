@@ -122,13 +122,17 @@ session/message.rs   end of data: header checks, DKIM, From and grants, DMARC,
                      spool, fast path (one method per step)
 session/sasl.rs      AUTH PLAIN/LOGIN exchanges (AuthExchange) and the
                      credential check
-address.rs     envelope syntax: paths, ESMTP parameters, HELO, local-part rules
+session/replies.rs   every reply the session sends, by stage
+address.rs     envelope syntax: paths, ESMTP parameters, HELO, local-part
+               rules, split_address (the one split at the last `@`)
 headers.rs     end-of-data header policy: the single From:, its authors, bare CRs,
                field count, forged-verdict stripping, display-name claims
                (the parsing is mailparse's)
 verdict.rs     DKIM/DMARC summaries recorded with each message
 quota.rs       storage limits: mailbox quota, free-disk floor
-auth.rs        credentials (argon2id), reload, sender grants
+auth.rs        AuthConfig: the credentials file, reload, the checked login
+  auth/password.rs    argon2id hashing, hash parsing and strength
+  auth/grants.rs      SenderGrants (--auth-senders)
 authority.rs   recipient authority: RecipientResolver, Resolution, Recipient
   authority/file.rs   FileAuthority (the JSON file, hot-reloaded)
   authority/fixed.rs  StaticAuthority (every local-part at --local-domains; testing)
@@ -140,7 +144,10 @@ sink.rs        where mail goes: DeliverySink, SinkFuture
 drain.rs       the retry engine: drain_at, spawn_drain, the retry schedule
 trace.rs       trace headers added at acceptance (Return-Path, Received,
                Authentication-Results)
-limit.rs       per-IP DNS, refused-recipient and AUTH-failure limits
+limit.rs       per-source-IP limits (re-exports its three modules)
+  limit/dns.rs        DnsLimiter: concurrent DNS-backed checks
+  limit/probe.rs      ProbeLimits: refused recipients
+  limit/failure.rs    FailureLimiter, and the AUTH failure limits
 fsutil.rs      file modes, owned directories
 testutil.rs    test helpers (mock resolvers, in-memory stores), also for
                mailserv's tests through the `test-util` feature

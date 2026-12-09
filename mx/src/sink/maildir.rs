@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{DeliverySink, SinkFuture, on_blocking_pool};
+use crate::address::split_address;
 use crate::fsutil::DEBRIS_MIN_AGE;
 use crate::spool::SpoolRcpt;
 
@@ -284,8 +285,7 @@ impl MaildirSink {
 /// could escape the maildir root). The caller treats that as a failed
 /// delivery (the message stays queued), never as a path to honor.
 fn split_recipient(recipient: &str) -> Result<(String, String)> {
-    let (local, domain) = recipient
-        .rsplit_once('@')
+    let (local, domain) = split_address(recipient)
         .ok_or_else(|| anyhow::anyhow!("no '@' in recipient {recipient:?}"))?;
     let local = local.to_ascii_lowercase();
     let domain = domain.to_ascii_lowercase();
@@ -327,7 +327,7 @@ const MAX_TAG_LEN: usize = 160;
 /// otherwise, so the two forms can't meet).
 fn address_tag(recipient: &str) -> String {
     use std::fmt::Write as _;
-    let (local, domain) = recipient.rsplit_once('@').unwrap_or((recipient, ""));
+    let (local, domain) = split_address(recipient).unwrap_or((recipient, ""));
     let mut tag = String::with_capacity(recipient.len());
     let escape = |part: &str, tag: &mut String| {
         for b in part.bytes() {
@@ -366,7 +366,7 @@ fn address_tag(recipient: &str) -> String {
 /// Blocking.
 ///
 /// Returns how many files were removed.
-pub fn sweep_sink_debris(sink: &MaildirSink, now: u64) -> usize {
+fn sweep_sink_debris(sink: &MaildirSink, now: u64) -> usize {
     match sink.sweep_debris(now, DEBRIS_MIN_AGE) {
         Ok(removed) => {
             for item in &removed {
@@ -386,8 +386,8 @@ pub fn sweep_sink_debris(sink: &MaildirSink, now: u64) -> usize {
 const SINK_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Sweep the crash debris from `sink`'s maildirs at startup and then
-/// hourly ([`sweep_sink_debris`], on the blocking pool), as a task on the
-/// current runtime.
+/// hourly (see [`MaildirSink::sweep_debris`]; each removal is logged at
+/// `warn`), on the blocking pool, as a task on the current runtime.
 pub fn spawn_debris_sweep(sink: Arc<MaildirSink>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(SINK_SWEEP_INTERVAL);

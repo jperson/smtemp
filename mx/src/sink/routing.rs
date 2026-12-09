@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{DeliverySink, SinkFuture};
+use crate::address::split_address;
 use crate::spool::SpoolRcpt;
 
 /// Delivers each copy through the sink set up for its routing mailbox's
@@ -52,8 +53,7 @@ impl RoutingSink {
     /// domain's route, or the default. A mailbox without an `@` goes to
     /// the default, which reports it as malformed.
     fn sink_for(&self, mailbox: &str) -> &dyn DeliverySink {
-        mailbox
-            .rsplit_once('@')
+        split_address(mailbox)
             .and_then(|(_, domain)| self.routes.get(&domain.to_ascii_lowercase()))
             .unwrap_or(&self.default)
             .as_ref()

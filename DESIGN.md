@@ -91,14 +91,19 @@ configuration file, listeners or privileges.
 Inside `mailserv`:
 
 ```
-main.rs        the composition: load the config, Startup::prepare (privileged),
-               load_auth and prepare_storage (still privileged),
-               drop_privileges, open the spool, sink and authority, start the
-               drain, then Server::on_reload (credentials) and Server::run
-               with a closure returning each session
+main.rs        the composition: load the config, Startup::prepare with its
+               server half (privileged), load_auth and prepare_storage (still
+               privileged), drop_privileges, open the spool and sink,
+               Stores::start (which starts the drain over them), then
+               Server::on_reload (credentials) and Server::run with a closure
+               returning each session
 lib.rs         the library: load_config, Startup, Server, the compose helpers,
                hash_password()
-config.rs      CLI flags, the TOML file, their merge (resolve_config), startup checks
+config.rs      Settings: every option, defined once (a macro makes each an
+               optional flag and an optional file key, and the merge); their
+               resolution (CLI > file > default) into Config = ServerConfig
+               (what the server uses) + MxConfig (what the policy uses);
+               startup checks
 server.rs      Startup (TLS, resolver CA, binding; create_owned_dirs for the
                caller) and Server (accept_loop, signals and reload hooks,
                graceful_shutdown, handle_connection: drives one session over
@@ -106,8 +111,9 @@ server.rs      Startup (TLS, resolver CA, binding; create_owned_dirs for the
                opens no store, loads no credentials, and doesn't use `mx`
 admission.rs   the accept loop's limits: ConnectionLimiter (per-IP concurrency
                and rate), the server-wide cap
-compose.rs     the stock wiring of mx: load_auth, prepare_storage, Stores,
-               authority_from_config, mx_session_config, credentials_reloader
+compose.rs     the stock wiring of mx from the whole Config: load_auth,
+               prepare_storage, Stores::start, authority_from_config (with the
+               hosted-domain set), mx_session_config, credentials_reloader
 tls.rs         certificates, resolver CA, handshakes
 privdrop.rs, hashpw.rs   privileges, `hash-password`
 ```
@@ -205,7 +211,8 @@ session type, or one that wraps `UserSession`, and can swap the spool, sink
 or authority in the `SessionConfig` it builds.
 
 The server doesn't know the policy either: `mailserv::server` uses no `mx`
-item. What the policy needs done with root's privileges happens in `main`
+item, and it is given only `ServerConfig`, the server's half of the
+configuration (the policy's half, `MxConfig`, goes to `compose`). What the policy needs done with root's privileges happens in `main`
 between `Startup::prepare` and `Startup::drop_privileges`: `load_auth` reads
 the credentials file, and `prepare_storage` has the server create the spool
 and maildir directories for the service user (`Startup::create_owned_dirs`).

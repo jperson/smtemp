@@ -410,8 +410,12 @@ drill), see DEPLOYMENT.md Phase F.
 
 **Customizing.** The server is assembled in `mailserv/src/main.rs`: it
 does the policy's privileged steps (credentials, storage directories),
-drops privileges, opens the spool, delivery sink and recipient authority,
+drops privileges, opens the spool, delivery sink and recipient authority
+(`Stores::start` also starts the queue drain over that spool and sink),
 registers the SIGHUP credentials reload, then calls `Server::run` with a
-closure that returns the session for each connection. A different sink (for example one per domain, through
+closure that returns the session for each connection. A new option is
+added once, in `Settings` (`mailserv/src/config.rs`), and resolved into
+the server's or the policy's half of `Config`; a test fails until this
+table documents it. A different sink (for example one per domain, through
 `mx::RoutingSink`), store or session policy is a change to `main.rs`, not
 to the server; see DESIGN.md §3.

@@ -8,7 +8,6 @@
 //! nothing of the policy (`mx`).
 
 use anyhow::Result;
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +18,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
 use crate::admission::Admission;
-use crate::config::Config;
+use crate::config::ServerConfig;
 use crate::privdrop;
 use crate::tls::{build_tls_acceptor, load_resolver_ca, tls_handshake};
 use smtp::ListenerMode;
@@ -46,7 +45,7 @@ pub(crate) const CONNECTION_BACKSTOP_GRACE: Duration = Duration::from_secs(120);
 /// to the service user.
 pub struct Startup {
     /// The resolved configuration.
-    config: Config,
+    config: ServerConfig,
     /// What was read and bound with the starting privileges.
     privileged: Privileged,
 }
@@ -60,7 +59,7 @@ impl Startup {
     ///
     /// Unreadable or invalid TLS or CA files; an unknown service user; a
     /// failed bind.
-    pub async fn prepare(config: Config) -> Result<Self> {
+    pub async fn prepare(config: ServerConfig) -> Result<Self> {
         // Anything created without an explicit mode is private to the
         // service user. The spool and maildirs also set 0600/0700
         // explicitly.
@@ -72,14 +71,13 @@ impl Startup {
             connections = privileged.dns_client.connections(),
             max_in_flight = privileged.dns_client.max_in_flight(),
             spf_deadline_ms = u64::try_from(spf::EVALUATION_DEADLINE.as_millis()).unwrap_or(u64::MAX),
-            max_dns_per_ip = config.max_dns_per_ip,
             "DNS-over-TLS client ready (pipelined connections, TTL cache)"
         );
         Ok(Startup { config, privileged })
     }
 
     /// The resolved configuration.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &ServerConfig {
         &self.config
     }
 
@@ -116,7 +114,6 @@ impl Startup {
         let Privileged {
             acceptor,
             dns_client,
-            local_domains,
             drop_to,
             listeners,
         } = privileged;
@@ -125,7 +122,6 @@ impl Startup {
             config,
             acceptor,
             dns_client,
-            local_domains,
             listeners,
             reload_hooks: Vec::new(),
         })
@@ -140,13 +136,11 @@ type ReloadHook = Box<dyn Fn() + Send + Sync>;
 /// available to configure them with.
 pub struct Server {
     /// The resolved configuration.
-    config: Config,
+    config: ServerConfig,
     /// The TLS acceptor, when a certificate is configured.
     acceptor: Option<Arc<TlsAcceptor>>,
     /// The shared DNS client.
     dns_client: Arc<dns::DnsClient>,
-    /// `domain` plus `local-domains`, lowercased.
-    local_domains: HashSet<String>,
     /// The bound listeners.
     listeners: Listeners,
     /// What SIGHUP runs, in the order given ([`Server::on_reload`]).
@@ -155,18 +149,13 @@ pub struct Server {
 
 impl Server {
     /// The resolved configuration.
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &ServerConfig {
         &self.config
     }
 
     /// The shared DNS client (DNS-over-TLS, pipelined, with a TTL cache).
     pub fn dns(&self) -> &Arc<dns::DnsClient> {
         &self.dns_client
-    }
-
-    /// `domain` plus `local-domains`, lowercased.
-    pub fn local_domains(&self) -> &HashSet<String> {
-        &self.local_domains
     }
 
     /// Run `hook` on every SIGHUP (after the hooks given before it), for
@@ -253,8 +242,6 @@ struct Privileged {
     acceptor: Option<Arc<TlsAcceptor>>,
     /// The shared DNS client (its resolver CA read here).
     dns_client: Arc<dns::DnsClient>,
-    /// `domain` plus `local-domains`, lowercased.
-    local_domains: HashSet<String>,
     /// The service user, when running as root.
     drop_to: Option<privdrop::Identity>,
     /// The bound listeners (ports below 1024 need the privileges).
@@ -269,7 +256,7 @@ struct Privileged {
 ///
 /// Unreadable or invalid TLS or CA files; an unknown service user; a
 /// failed bind.
-async fn prepare_privileged(config: &Config) -> Result<Privileged> {
+async fn prepare_privileged(config: &ServerConfig) -> Result<Privileged> {
     let acceptor = match (&config.tls_cert, &config.tls_key) {
         (Some(cert), Some(key)) => {
             let a = build_tls_acceptor(cert, key).await?;
@@ -307,15 +294,6 @@ async fn prepare_privileged(config: &Config) -> Result<Privileged> {
         None => dns_client,
     });
 
-    let mut local_domains: HashSet<String> = match &config.local_domains {
-        Some(spec) if !spec.is_empty() => spec
-            .split(',')
-            .map(|d| d.trim().to_ascii_lowercase())
-            .collect(),
-        _ => HashSet::new(),
-    };
-    local_domains.insert(config.domain.to_ascii_lowercase());
-
     // Privileges. Decide before binding, so a misconfiguration (root
     // without --user, an unknown user) stops startup without touching the
     // port.
@@ -340,7 +318,6 @@ async fn prepare_privileged(config: &Config) -> Result<Privileged> {
     Ok(Privileged {
         acceptor,
         dns_client,
-        local_domains,
         drop_to,
         listeners: Listeners {
             mx: listener,
@@ -373,7 +350,7 @@ fn drop_privileges(drop_to: Option<&privdrop::Identity>) -> Result<()> {
 }
 
 /// Log the effective listener and limit settings.
-fn log_listening(config: &Config) {
+fn log_listening(config: &ServerConfig) {
     info!(
         host = %config.host,
         port = config.port,
@@ -381,14 +358,8 @@ fn log_listening(config: &Config) {
         submissions_port = ?config.submissions_port,
         domain = %config.domain,
         resolver = %config.resolver,
-        spool_dir = %config.spool_dir,
-        maildir_dir = %config.maildir_dir,
         max_connections = config.max_connections,
         max_conn_per_ip = config.max_conn_per_ip,
-        mailbox_quota_bytes = ?config.mailbox_quota_bytes,
-        min_free_disk_bytes = ?config.min_free_disk_bytes,
-        max_refused_rcpt_per_session = config.max_refused_rcpt_per_session,
-        max_refused_rcpt_per_ip = config.max_refused_rcpt_per_ip,
         max_conn_rate_per_ip = config.max_conn_rate_per_ip,
         "listening"
     );
@@ -525,7 +496,7 @@ where
 /// `shutdown_tx`, and wait up to the grace period for them to finish (a
 /// second signal skips the wait).
 async fn graceful_shutdown(
-    config: &Config,
+    config: &ServerConfig,
     global_capacity: &tokio::sync::Semaphore,
     listeners: Listeners,
     shutdown_tx: tokio::sync::watch::Sender<bool>,

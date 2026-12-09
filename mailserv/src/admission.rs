@@ -30,7 +30,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::ServerConfig;
 
 /// The accept loop's connection limits, applied before any session work.
 pub(crate) struct Admission {
@@ -44,7 +44,7 @@ pub(crate) struct Admission {
 
 impl Admission {
     /// The limits `config` sets.
-    pub(crate) fn new(config: &Config) -> Self {
+    pub(crate) fn new(config: &ServerConfig) -> Self {
         Admission {
             limiter: Arc::new(ConnectionLimiter::new(
                 config.max_conn_per_ip,

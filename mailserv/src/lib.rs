@@ -26,7 +26,7 @@ pub use compose::{
     Stores, authority_from_config, credentials_reloader, load_auth, mx_session_config,
     prepare_storage,
 };
-pub use config::{Args, Command, Config, load as load_config};
+pub use config::{Args, Command, Config, MxConfig, ServerConfig, Settings, load as load_config};
 pub use server::{Server, Startup};
 
 /// Run the `hash-password` utility: read a password from stdin and print

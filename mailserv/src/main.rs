@@ -48,26 +48,19 @@ async fn main() -> Result<()> {
     // policy reads the credentials and creates its storage directories
     // for the service user.
     let config = mailserv::load_config(args).await?;
-    let startup = mailserv::Startup::prepare(config).await?;
-    let auth = mailserv::load_auth(startup.config())?;
-    mailserv::prepare_storage(&startup)?;
+    let startup = mailserv::Startup::prepare(config.server.clone()).await?;
+    let auth = mailserv::load_auth(&config)?;
+    mailserv::prepare_storage(&startup, &config)?;
     let server = startup.drop_privileges()?;
 
     // Unprivileged from here: the stores belong to the service user.
-    let config = server.config();
-    let reload_credentials = mailserv::credentials_reloader(config, auth.clone());
-    let spool = Arc::new(mx::DiskSpool::open(&config.spool_dir, None)?);
-    let maildir = Arc::new(mx::MaildirSink::open(&config.maildir_dir)?);
+    let reload_credentials = mailserv::credentials_reloader(&config, auth.clone());
+    let spool = Arc::new(mx::DiskSpool::open(&config.mx.spool_dir, None)?);
+    let maildir = Arc::new(mx::MaildirSink::open(&config.mx.maildir_dir)?);
     mx::sink::spawn_debris_sweep(Arc::clone(&maildir));
-    let sink: Arc<dyn mx::DeliverySink> = maildir;
-    mx::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
-
-    let stores = mailserv::Stores {
-        authority: mailserv::authority_from_config(&server)?,
-        spool,
-        sink,
-    };
-    let cfg = Arc::new(mailserv::mx_session_config(&server, stores, auth));
+    // The drain starts with the stores, over this spool into this sink.
+    let stores = mailserv::Stores::start(mailserv::authority_from_config(&config)?, spool, maildir);
+    let cfg = Arc::new(mailserv::mx_session_config(&config, &server, stores, auth));
 
     server
         .on_reload(reload_credentials)

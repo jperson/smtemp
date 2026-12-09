@@ -9,42 +9,70 @@
 //! its own session type.
 
 use anyhow::Result;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, MxConfig};
 use crate::server::{Server, Startup};
 use mx::auth::AuthConfig;
 use mx::authority::{FileAuthority, RecipientResolver, StaticAuthority};
 use mx::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
 use mx::sink::DeliverySink;
-use mx::spool::SpoolWriter;
+use mx::spool::{SpoolQueue, SpoolWriter};
 use mx::{limit, quota};
 
-/// Where the built-in policy looks up recipients and puts mail.
+/// Where the built-in policy looks up recipients and puts mail, with the
+/// queue drain running over them: made by [`Stores::start`], so the
+/// drain always retries into the sink the sessions deliver to.
 pub struct Stores {
     /// Recipient authority: hosted domains, policy modes, and the
     /// address-to-mailbox mapping.
-    pub authority: Arc<dyn RecipientResolver>,
+    authority: Arc<dyn RecipientResolver>,
     /// Spool: every accepted message is written here before the 250.
-    pub spool: Arc<dyn SpoolWriter>,
-    /// Delivery sink, for the fast path and quota usage. The drain
-    /// ([`spawn_drain`](mx::spawn_drain)) should deliver into the same
-    /// one.
-    pub sink: Arc<dyn DeliverySink>,
+    spool: Arc<dyn SpoolWriter>,
+    /// Delivery sink, for the fast path, the drain, and quota usage.
+    sink: Arc<dyn DeliverySink>,
+}
+
+impl Stores {
+    /// The stores `authority`, `spool` and `sink`, with the queue drain
+    /// ([`spawn_drain`](mx::spawn_drain)) started over `spool` into
+    /// `sink`: the same sink the sessions' fast path delivers to, so a
+    /// retried message lands where an immediate delivery would have.
+    /// Call it on the runtime, after [`Startup::drop_privileges`].
+    pub fn start<Q>(
+        authority: Arc<dyn RecipientResolver>,
+        spool: Arc<Q>,
+        sink: Arc<dyn DeliverySink>,
+    ) -> Stores
+    where
+        Q: SpoolQueue + SpoolWriter + 'static,
+    {
+        mx::spawn_drain(Arc::clone(&spool), Arc::clone(&sink));
+        Stores {
+            authority,
+            spool,
+            sink,
+        }
+    }
 }
 
 /// The built-in policy's settings: `stores` and `auth` (from
-/// [`load_auth`]), plus the limits from `server`'s configuration. Also loads the Public Suffix List,
-/// starts the DNS metrics task, and warns when the disk is already below
-/// the free-space floor.
+/// [`load_auth`]), the limits in `config`, and `server`'s DNS client.
+/// Also logs the policy settings, loads the Public Suffix List, starts
+/// the DNS metrics task, and warns when the disk is already below the
+/// free-space floor.
 pub fn mx_session_config(
+    config: &Config,
     server: &Server,
     stores: Stores,
     auth: Option<Arc<AuthConfig>>,
 ) -> SessionConfig {
-    let config = server.config();
+    let domain = config.server.domain.clone();
+    let config = &config.mx;
+    log_policy_settings(config);
     let Stores {
         authority,
         spool,
@@ -92,7 +120,7 @@ pub fn mx_session_config(
     }
 
     SessionConfig {
-        domain: config.domain.clone(),
+        domain,
         max_data: config.max_data_bytes,
         auth,
         authority,
@@ -110,16 +138,23 @@ pub fn mx_session_config(
     }
 }
 
-/// The recipient authority `server`'s configuration names: the
-/// `authority` file, or the static `local_domains` fallback (testing
-/// only).
+/// The recipient authority `config` names: the `authority` file, or the
+/// static fallback (testing only) for the server's `domain` plus
+/// `local-domains`.
 ///
 /// # Errors
 ///
 /// The authority file can't be read or is invalid.
-pub fn authority_from_config(server: &Server) -> Result<Arc<dyn RecipientResolver>> {
-    let config = server.config();
-    let local_domains = server.local_domains();
+pub fn authority_from_config(config: &Config) -> Result<Arc<dyn RecipientResolver>> {
+    let mut local_domains: HashSet<String> = match &config.mx.local_domains {
+        Some(spec) if !spec.is_empty() => spec
+            .split(',')
+            .map(|d| d.trim().to_ascii_lowercase())
+            .collect(),
+        _ => HashSet::new(),
+    };
+    local_domains.insert(config.server.domain.to_ascii_lowercase());
+    let config = &config.mx;
     // The recipient authority: a JSON file when configured — the
     // console's publishing format, hot-reloaded — otherwise the static
     // fallback for --local-domains (every local-part accepts).
@@ -162,6 +197,8 @@ pub fn authority_from_config(server: &Server) -> Result<Arc<dyn RecipientResolve
 /// The credentials file is unreadable or invalid, a grant is invalid, or
 /// `auth-senders` is set without `auth-users-file`.
 pub fn load_auth(config: &Config) -> Result<Option<Arc<AuthConfig>>> {
+    let listeners = &config.server;
+    let config = &config.mx;
     let Some(path) = &config.auth_users_file else {
         if config
             .auth_senders
@@ -180,7 +217,7 @@ pub fn load_auth(config: &Config) -> Result<Option<Arc<AuthConfig>>> {
         auth.user_count()
     );
     log_login_warnings(&auth);
-    if config.submission_port.is_none() && config.submissions_port.is_none() {
+    if listeners.submission_port.is_none() && listeners.submissions_port.is_none() {
         warn!(
             "auth-users-file is set but no submission port is: AUTH is only offered on \
              submission-port/submissions-port, so these logins can't be used"
@@ -200,7 +237,7 @@ pub fn credentials_reloader(
     config: &Config,
     auth: Option<Arc<AuthConfig>>,
 ) -> impl Fn() + Send + Sync + 'static {
-    if let (Some(_), Some(path)) = (&auth, &config.auth_users_file)
+    if let (Some(_), Some(path)) = (&auth, &config.mx.auth_users_file)
         && std::fs::File::open(path).is_err()
     {
         warn!(
@@ -224,8 +261,8 @@ pub fn credentials_reloader(
 /// # Errors
 ///
 /// A directory can't be created.
-pub fn prepare_storage(startup: &Startup) -> Result<()> {
-    let config = startup.config();
+pub fn prepare_storage(startup: &Startup, config: &Config) -> Result<()> {
+    let config = &config.mx;
     startup.create_owned_dirs(&[
         std::path::Path::new(&config.spool_dir),
         std::path::Path::new(&config.maildir_dir),
@@ -236,7 +273,7 @@ pub fn prepare_storage(startup: &Startup) -> Result<()> {
 
 /// Warn about storage paths that would surprise an operator: relative
 /// ones, and directories other users can access.
-fn warn_storage_paths(config: &Config) {
+fn warn_storage_paths(config: &MxConfig) {
     for (what, dir) in [
         ("spool", &config.spool_dir),
         ("maildir", &config.maildir_dir),
@@ -259,6 +296,22 @@ fn warn_storage_paths(config: &Config) {
             );
         }
     }
+}
+
+/// Log the policy settings in effect (the server logs its own when it
+/// starts listening).
+fn log_policy_settings(config: &MxConfig) {
+    info!(
+        max_data_bytes = config.max_data_bytes,
+        mailbox_quota_bytes = ?config.mailbox_quota_bytes,
+        min_free_disk_bytes = ?config.min_free_disk_bytes,
+        max_refused_rcpt_per_session = config.max_refused_rcpt_per_session,
+        max_refused_rcpt_per_ip = config.max_refused_rcpt_per_ip,
+        max_dns_per_ip = config.max_dns_per_ip,
+        spool_dir = %config.spool_dir,
+        maildir_dir = %config.maildir_dir,
+        "policy settings"
+    );
 }
 
 /// Warn about logins in `auth` that are configured but weak or unusable:

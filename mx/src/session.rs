@@ -70,16 +70,6 @@ pub(crate) const SENDER_NOT_OWNED: &[u8] =
 pub(crate) const FROM_NOT_OWNED: &[u8] =
     b"550 5.7.1 From address not owned by authenticated user\r\n";
 
-/// AUTH refused without checking: this session or its source IP has used
-/// up its failure budget (RFC 4954 §6: temporary authentication failure).
-pub(crate) const AUTH_TOO_MANY_FAILURES: &[u8] =
-    b"454 4.7.0 Too many failed authentication attempts, try again later\r\n";
-
-/// AUTH refused without checking: every password-check slot stayed busy
-/// for [`auth::AUTH_CHECK_WAIT`] (AUDIT P9). Temporary, and counted as no
-/// failure: the client should retry.
-pub(crate) const AUTH_BUSY: &[u8] = b"454 4.7.0 Authentication service busy, try again later\r\n";
-
 /// Malformed address in a MAIL FROM path.
 pub(crate) const BAD_ADDRESS: &[u8] = b"501 5.1.7 Bad sender address syntax\r\n";
 
@@ -96,9 +86,10 @@ pub(crate) const DNS_BUSY: &[u8] =
 /// CRLF). Refused because parsers disagree on where such a line ends.
 pub(crate) const BARE_CR_IN_HEADER: &[u8] = b"550 5.6.0 Message header contains a bare CR\r\n";
 
-/// The header block has more than [`MAX_HEADER_FIELDS`] fields. Refused
-/// before any header is parsed, since the parsers hold an entry per
-/// field.
+/// The header block has more than
+/// [`MAX_HEADER_FIELDS`](crate::headers::MAX_HEADER_FIELDS) fields.
+/// Refused before any header is parsed, since the parsers hold an entry
+/// per field.
 pub(crate) const TOO_MANY_HEADER_FIELDS: &[u8] =
     b"552 5.3.4 Message header has too many fields\r\n";
 
@@ -129,6 +120,9 @@ pub(crate) const MAILBOX_CHECK_FAILED: &[u8] =
 
 /// RFC 5321 Section 4.5.3.1.8: at least 100 recipients.
 pub(crate) const MAX_RCPT: usize = 100;
+
+/// RFC 5321 Section 3.3: RCPT before an accepted MAIL FROM.
+pub(crate) const NEED_MAIL: &[u8] = b"503 5.5.1 Error: need MAIL command\r\n";
 
 /// RFC 5321 Section 3.3: DATA with no accepted recipients.
 pub(crate) const NO_RECIPIENTS: &[u8] = b"503 5.5.1 No valid recipients\r\n";
@@ -258,6 +252,21 @@ impl Transaction {
         }
     }
 
+    /// Add the accepted recipient `rcpt`, whose size limit `limit` becomes
+    /// the transaction's, and whose mailbox has the quota `quota` (`None`:
+    /// no quota), recorded once per mailbox for
+    /// [`UserSession::recheck_quotas_for_size`].
+    fn add_recipient(&mut self, rcpt: spool::SpoolRcpt, limit: usize, quota: Option<u64>) {
+        self.limit = limit;
+        if let Some(quota) = quota {
+            let mailbox = rcpt.mailbox.to_ascii_lowercase();
+            if !self.quotas.iter().any(|(m, _)| *m == mailbox) {
+                self.quotas.push((mailbox, quota));
+            }
+        }
+        self.rcpt_to.push(rcpt);
+    }
+
     /// Returns the domains of the accepted recipients, lowercased, sorted
     /// and deduplicated, for logs.
     fn rcpt_domains(&self) -> Vec<String> {
@@ -320,10 +329,9 @@ pub struct UserSession {
     /// Failed AUTH attempts on this connection (capped at
     /// [`auth::MAX_FAILURES_PER_SESSION`]; survives STARTTLS).
     auth_failures: u32,
-    /// AUTH LOGIN continuation state: the user name already received.
-    auth_login_user: Option<String>,
-    /// The mechanism of the in-progress AUTH continuation.
-    auth_pending: Option<&'static str>,
+    /// The AUTH exchange waiting for the client's next line, if any.
+    #[serde(skip_serializing)]
+    auth_exchange: Option<AuthExchange>,
     /// Cache of *accepted* resolutions for the transaction in progress,
     /// keyed by lowercased address. Refusals are never cached — every
     /// refusal must reach the authority (the "exactly once" invariant).
@@ -377,8 +385,7 @@ impl UserSession {
             authenticated: None,
             mode,
             auth_failures: 0,
-            auth_login_user: None,
-            auth_pending: None,
+            auth_exchange: None,
             rcpt_cache: HashMap::new(),
             dmarc: None,
             refused_rcpts: 0,
@@ -567,46 +574,156 @@ impl UserSession {
         None
     }
 
-    /// Check `user`/`pass` against `auth` (an argon2id check on the
-    /// blocking pool, rate-limited per source IP; see
-    /// [`auth::AuthConfig::check`]); on a match, the session becomes
-    /// authenticated as `user`.
+    /// Ask the recipient authority about `addr`, within
+    /// [`AUTHORITY_TIMEOUT`], on the blocking pool (the authority is
+    /// synchronous).
     ///
-    /// Returns `235` on success and `535` on a mismatch. Once this
-    /// session has failed [`auth::MAX_FAILURES_PER_SESSION`] times, or
-    /// its IP has used up its failure budget, returns `454` without
-    /// checking anything; so does a check slot that stays busy for
-    /// [`auth::AUTH_CHECK_WAIT`] (counted as no failure).
-    async fn verify_credentials(
-        &mut self,
-        auth: &Arc<auth::AuthConfig>,
-        user: &str,
-        pass: &str,
-    ) -> smtp::Control {
-        if self.auth_failures >= auth::MAX_FAILURES_PER_SESSION {
-            return smtp::Control::tempfail(AUTH_TOO_MANY_FAILURES);
+    /// Accepted resolutions are cached for the transaction; refusals never
+    /// are, so every refusal is observed by the authority exactly once.
+    /// An error, a failed task and a timeout all mean the authority is
+    /// unavailable.
+    async fn resolve_recipient(&mut self, addr: &str) -> AuthorityAnswer {
+        let cache_key = addr.to_ascii_lowercase();
+        if let Some(hit) = self.rcpt_cache.get(&cache_key) {
+            return AuthorityAnswer::Accept(hit.clone());
         }
-        // Never log the password.
-        match auth.check(self.peer.ip(), user, pass).await {
-            auth::AuthCheck::Accepted => {
-                self.authenticated = Some(user.to_string());
-                info!(user = %user, "authenticated");
-                smtp::Control::accept(b"235 2.7.0 Authentication successful\r\n")
+        let authority = self.cfg.authority.clone();
+        let lookup = addr.to_string();
+        let attempt = tokio::time::timeout(
+            AUTHORITY_TIMEOUT,
+            tokio::task::spawn_blocking(move || authority.resolve(&lookup)),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(Ok(Resolution::Accept(recipient)))) => {
+                self.rcpt_cache.insert(cache_key, recipient.clone());
+                AuthorityAnswer::Accept(recipient)
             }
-            auth::AuthCheck::Rejected => {
-                self.auth_failures += 1;
-                info!(user = %user, failures = self.auth_failures, "authentication failed");
-                smtp::Control::reject(b"535 5.7.8 Authentication credentials invalid\r\n")
+            Ok(Ok(Ok(Resolution::NotHosted))) => AuthorityAnswer::NotHosted,
+            Ok(Ok(Ok(Resolution::Refuse { mode, reason }))) => {
+                AuthorityAnswer::Refuse { mode, reason }
             }
-            auth::AuthCheck::Blocked => {
-                warn!(user = %user, "authentication refused: too many failures from this address");
-                smtp::Control::tempfail(AUTH_TOO_MANY_FAILURES)
-            }
-            auth::AuthCheck::Busy => {
-                // No slot freed in time; nothing was checked, so this
-                // counts against neither the session nor the IP budget.
-                warn!(user = %user, "authentication refused: check slots busy");
-                smtp::Control::tempfail(AUTH_BUSY)
+            Ok(Ok(Err(e))) => AuthorityAnswer::Unavailable(e.to_string()),
+            Ok(Err(e)) => AuthorityAnswer::Unavailable(format!("authority task failed: {e}")),
+            Err(_) => AuthorityAnswer::Unavailable("authority timed out".into()),
+        }
+    }
+
+    /// Add `addr`, which the authority resolved to `recipient`, to the
+    /// transaction, once its size limit and mailbox quota allow it.
+    ///
+    /// Returns `250`; `552` when the declared SIZE is over the recipient's
+    /// limit; `452` when its limit differs from the transaction's or its
+    /// mailbox is full; `451` when the mailbox usage can't be measured;
+    /// `503` without a transaction.
+    async fn accept_recipient(
+        &mut self,
+        addr: String,
+        recipient: authority::Recipient,
+    ) -> smtp::Control {
+        let Some(txn) = &self.txn else {
+            return smtp::Control::reject(NEED_MAIL);
+        };
+        // The recipient's size limit: its domain's own
+        // `max-message-bytes`, which can only lower the server's.
+        let limit = recipient
+            .max_message_bytes
+            .map_or(self.cfg.max_data, |l| l.min(self.cfg.max_data));
+        // RFC 1870 §6.1: a declared SIZE over this recipient's limit is
+        // refused here, before any data is sent; the sender's MTA bounces
+        // (we never self-bounce).
+        if let Some(size) = txn.declared_size.filter(|&s| s > limit as u64) {
+            self.log_size_refusal(
+                "rcpt_to",
+                Some(size),
+                limit,
+                "declared SIZE over the recipient domain's limit",
+            );
+            return smtp::Control::reject(
+                b"552 5.3.4 Message size exceeds the recipient's limit\r\n",
+            );
+        }
+        // One transaction carries one size limit. A recipient whose limit
+        // differs from those already accepted is deferred to a separate
+        // transaction (RFC 5321 §4.5.3.1.10), so one tenant's lower limit
+        // can never cause mail to another tenant to be refused.
+        if !txn.rcpt_to.is_empty() && limit != txn.limit {
+            info!(
+                rcpt = %addr,
+                limit,
+                transaction_limit = txn.limit,
+                "recipient deferred: different message size limit"
+            );
+            return smtp::Control::tempfail(
+                b"452 4.5.3 Recipient has a different size limit; send it in a separate transaction\r\n",
+            );
+        }
+        if let Some(reply) = self
+            .check_mailbox_quota(&addr, &recipient.mailbox, recipient.quota_bytes)
+            .await
+        {
+            return reply;
+        }
+        let quota = self.cfg.storage.quota_for(recipient.quota_bytes);
+        // The shared borrow above can't be held across the mutation; the
+        // transaction is still there (nothing ends it while this runs).
+        let Some(txn) = self.txn.as_mut() else {
+            return smtp::Control::reject(NEED_MAIL);
+        };
+        txn.add_recipient(
+            spool::SpoolRcpt {
+                address: addr,
+                mailbox: recipient.mailbox,
+                user: recipient.user,
+                public_key: recipient.public_key,
+                key_generation: recipient.key_generation,
+            },
+            limit,
+            quota,
+        );
+        smtp::Control::accept(UserSession::OK)
+    }
+
+    /// Evaluate SPF (RFC 7208 `check_host`) for the identity `sender` at
+    /// `domain`, from this session's peer, as the `stage` check (helo or
+    /// mail_from). The evaluation holds one of the source IP's DNS permits
+    /// (DESIGN §9).
+    ///
+    /// Evaluation errors map to their results: transient DNS failures and
+    /// an exceeded evaluation deadline are TempError, unusable records and
+    /// exhausted lookup budgets are PermError. The reason is logged, since
+    /// it is otherwise lost in the mapping.
+    ///
+    /// # Errors
+    ///
+    /// [`limit::DnsBusy`] (logged) when no DNS permit frees up within
+    /// [`limit::DNS_LIMIT_WAIT`]; the caller decides what that means for
+    /// its stage.
+    async fn evaluate_spf(
+        &self,
+        stage: &str,
+        sender: &str,
+        domain: &str,
+    ) -> Result<SpfResult, limit::DnsBusy> {
+        let Ok(_permit) = self.cfg.dns_limit.acquire(self.peer.ip()).await else {
+            log_dns_busy(stage);
+            return Err(limit::DnsBusy);
+        };
+        let resolver = spf::DotResolver::shared(self.cfg.dns.clone());
+        let sender = sender.to_string();
+        match spf::check_host(
+            &resolver,
+            self.peer.ip(),
+            &sender,
+            domain.to_string(),
+            &self.helo,
+        )
+        .await
+        {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                log_spf_error(stage, domain, &e);
+                Ok(e.to_result())
             }
         }
     }
@@ -639,35 +756,13 @@ impl smtp::SmtpSession for UserSession {
         self.spf_helo = if h.starts_with('[') || self.mode.is_submission() {
             None
         } else {
-            // The evaluation holds one of this source IP's DNS permits
-            // (DESIGN §9). If none frees up in time, the HELO identity
-            // is TempError, which never rejects HELO: MAIL FROM decides.
-            match self.cfg.dns_limit.acquire(self.peer.ip()).await {
-                Err(limit::DnsBusy) => {
-                    log_dns_busy("helo");
-                    Some(SpfResult::TempError)
-                }
-                Ok(_permit) => match spf::check_host(
-                    &spf::DotResolver::shared(self.cfg.dns.clone()),
-                    self.peer.ip(),
-                    &format!("postmaster@{h}"),
-                    h.to_string(),
-                    &self.helo,
-                )
-                .await
-                {
-                    Ok(result) => Some(result),
-                    // Map evaluation errors to their results: transient
-                    // DNS failures and an exceeded evaluation deadline are
-                    // TempError, unusable records and exhausted lookup
-                    // budgets are PermError. The reason is logged — it is
-                    // otherwise lost in the mapping.
-                    Err(e) => {
-                        log_spf_error("helo", h, &e);
-                        Some(e.to_result())
-                    }
-                },
-            }
+            // With no DNS permit free in time, the HELO identity is
+            // TempError, which never rejects HELO: MAIL FROM decides.
+            Some(
+                self.evaluate_spf("helo", &format!("postmaster@{h}"), h)
+                    .await
+                    .unwrap_or(SpfResult::TempError),
+            )
         };
 
         info!(spf_helo = ?self.spf_helo, "helo identity spf");
@@ -731,8 +826,7 @@ impl smtp::SmtpSession for UserSession {
         self.helo = None;
         self.spf_helo = None;
         self.authenticated = None;
-        self.auth_pending = None;
-        self.auth_login_user = None;
+        self.auth_exchange = None;
         self.clear_envelope();
     }
 
@@ -750,87 +844,12 @@ impl smtp::SmtpSession for UserSession {
         )
     )]
     async fn auth(&mut self, mechanism: &str, initial: Option<&[u8]>) -> smtp::Control {
-        // The MX never takes credentials: AUTH is a submission feature.
-        if !self.mode.is_submission() {
-            return smtp::Control::reject(b"502 5.5.1 Authentication not supported\r\n");
-        }
-        // RFC 8310 Section 2: credentials must not traverse an unencrypted
-        // channel; only offer/accept AUTH on an established TLS session.
-        if !self.tls_active {
-            return smtp::Control::reject(
-                b"538 5.7.11 Encryption required for requested authentication mechanism\r\n",
-            );
-        }
-        if self.authenticated.is_some() {
-            return smtp::Control::reject(b"503 5.5.1 Already authenticated\r\n");
-        }
-        let Some(users) = self.cfg.auth.clone() else {
-            return smtp::Control::reject(b"502 5.5.1 Authentication not supported\r\n");
-        };
-        // A new exchange starts clean, however the last one ended (a `*`
-        // abort or RSET mid-exchange never reaches the policy), so a stale
-        // LOGIN user name can never pair with this exchange's password.
-        self.auth_pending = None;
-        self.auth_login_user = None;
-
-        // RFC 4954 §4: SASL mechanism names are case-insensitive.
-        match mechanism.to_ascii_uppercase().as_str() {
-            "PLAIN" => {
-                let Some(initial) = initial else {
-                    self.auth_pending = Some("PLAIN");
-                    return smtp::Control::challenge(b"334 \r\n");
-                };
-                match smtp::decode_b64(initial)
-                    .as_deref()
-                    .and_then(smtp::decode_plain)
-                {
-                    Some((user, pass)) => self.verify_credentials(&users, &user, &pass).await,
-                    None => smtp::Control::reject(b"501 5.5.2 Invalid base64 data\r\n"),
-                }
-            }
-            "LOGIN" => {
-                self.auth_pending = Some("LOGIN");
-                match initial {
-                    Some(initial) => match smtp::decode_b64(initial) {
-                        Some(user) => {
-                            self.auth_login_user =
-                                Some(String::from_utf8_lossy(&user).into_owned());
-                            smtp::Control::challenge(b"334 UGFzc3dvcmQ6\r\n")
-                        }
-                        None => smtp::Control::reject(b"501 5.5.2 Invalid base64 data\r\n"),
-                    },
-                    None => smtp::Control::challenge(b"334 VXNlcm5hbWU6\r\n"),
-                }
-            }
-            _ => smtp::Control::reject(b"504 5.5.4 Unrecognized authentication type\r\n"),
-        }
+        self.start_auth(mechanism, initial).await
     }
 
     #[instrument(skip(self, line), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn auth_line(&mut self, line: &[u8]) -> smtp::Control {
-        let Some(data) = smtp::decode_b64(line) else {
-            return smtp::Control::reject(b"501 5.5.2 Invalid base64 data\r\n");
-        };
-        let Some(users) = self.cfg.auth.clone() else {
-            return smtp::Control::reject(b"502 5.5.1 Authentication not supported\r\n");
-        };
-        match self.auth_pending.take() {
-            Some("PLAIN") => match smtp::decode_plain(&data) {
-                Some((user, pass)) => self.verify_credentials(&users, &user, &pass).await,
-                None => smtp::Control::reject(b"501 5.5.2 Invalid PLAIN response\r\n"),
-            },
-            Some("LOGIN") => {
-                if let Some(user) = self.auth_login_user.take() {
-                    let pass = String::from_utf8_lossy(&data).into_owned();
-                    self.verify_credentials(&users, &user, &pass).await
-                } else {
-                    self.auth_login_user = Some(String::from_utf8_lossy(&data).into_owned());
-                    self.auth_pending = Some("LOGIN");
-                    smtp::Control::challenge(b"334 UGFzc3dvcmQ6\r\n")
-                }
-            }
-            _ => smtp::Control::reject(b"501 5.5.2 No authentication in progress\r\n"),
-        }
+        self.continue_auth(line).await
     }
 
     #[instrument(skip(self, path), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -926,32 +945,12 @@ impl smtp::SmtpSession for UserSession {
         }
 
         let result = match identity {
+            // With no DNS permit free in time, refuse temporarily: the
+            // sender retries; nothing is recorded.
             Some((sender, domain)) => {
-                // One of this source IP's DNS permits (DESIGN §9). If
-                // none frees up in time, refuse temporarily: the sender
-                // retries; nothing is recorded.
-                let Ok(_permit) = self.cfg.dns_limit.acquire(self.peer.ip()).await else {
-                    log_dns_busy("mail_from");
-                    return smtp::Control::tempfail(DNS_BUSY);
-                };
-                match spf::check_host(
-                    &spf::DotResolver::shared(self.cfg.dns.clone()),
-                    self.peer.ip(),
-                    &sender,
-                    domain.clone(),
-                    &self.helo,
-                )
-                .await
-                {
+                match self.evaluate_spf("mail_from", &sender, &domain).await {
                     Ok(result) => result,
-                    // Map evaluation errors to their results: transient
-                    // DNS failures and an exceeded evaluation deadline are
-                    // TempError (retryable), unusable records and
-                    // exhausted lookup budgets are PermError.
-                    Err(e) => {
-                        log_spf_error("mail_from", &domain, &e);
-                        e.to_result()
-                    }
+                    Err(limit::DnsBusy) => return smtp::Control::tempfail(DNS_BUSY),
                 }
             }
             // No SPF-checkable identity: nothing to assert.
@@ -979,7 +978,7 @@ impl smtp::SmtpSession for UserSession {
         // The envelope sender must come first (RFC 5321 Section 3.3: the
         // transaction is MAIL, then RCPT, then DATA).
         let Some(txn) = &self.txn else {
-            return smtp::Control::reject(b"503 5.5.1 Error: need MAIL command\r\n");
+            return smtp::Control::reject(NEED_MAIL);
         };
         // Address probing: a connection that has had too many refusals, or
         // from an IP that has, ends here, before the authority is asked, so
@@ -1029,101 +1028,8 @@ impl smtp::SmtpSession for UserSession {
         // receive mail under the domain's policy mode, and where the
         // mail routes. Fail-closed: an authority that cannot be consulted
         // means a temporary refusal, never accept-then-fail.
-        let cache_key = addr.to_ascii_lowercase();
-        let answer = if let Some(hit) = self.rcpt_cache.get(&cache_key) {
-            AuthorityAnswer::Accept(hit.clone())
-        } else {
-            let authority = self.cfg.authority.clone();
-            let lookup = addr.clone();
-            let attempt = tokio::time::timeout(
-                AUTHORITY_TIMEOUT,
-                tokio::task::spawn_blocking(move || authority.resolve(&lookup)),
-            )
-            .await;
-            match attempt {
-                Ok(Ok(Ok(Resolution::Accept(recipient)))) => {
-                    // Successes-only cache: refusals always re-consult
-                    // the authority, so every refusal is observed by it
-                    // exactly once.
-                    self.rcpt_cache.insert(cache_key, recipient.clone());
-                    AuthorityAnswer::Accept(recipient)
-                }
-                Ok(Ok(Ok(Resolution::NotHosted))) => AuthorityAnswer::NotHosted,
-                Ok(Ok(Ok(Resolution::Refuse { mode, reason }))) => {
-                    AuthorityAnswer::Refuse { mode, reason }
-                }
-                Ok(Ok(Err(e))) => AuthorityAnswer::Unavailable(e.to_string()),
-                Ok(Err(e)) => AuthorityAnswer::Unavailable(format!("authority task failed: {e}")),
-                Err(_) => AuthorityAnswer::Unavailable("authority timed out".into()),
-            }
-        };
-
-        match answer {
-            AuthorityAnswer::Accept(recipient) => {
-                // The recipient's size limit: its domain's own
-                // `max-message-bytes`, which can only lower the server's.
-                let limit = recipient
-                    .max_message_bytes
-                    .map_or(self.cfg.max_data, |l| l.min(self.cfg.max_data));
-                // RFC 1870 §6.1: a declared SIZE over this recipient's
-                // limit is refused here, before any data is sent; the
-                // sender's MTA bounces (we never self-bounce).
-                let Some(txn) = &self.txn else {
-                    return smtp::Control::reject(b"503 5.5.1 Error: need MAIL command\r\n");
-                };
-                if let Some(size) = txn.declared_size.filter(|&s| s > limit as u64) {
-                    self.log_size_refusal(
-                        "rcpt_to",
-                        Some(size),
-                        limit,
-                        "declared SIZE over the recipient domain's limit",
-                    );
-                    return smtp::Control::reject(
-                        b"552 5.3.4 Message size exceeds the recipient's limit\r\n",
-                    );
-                }
-                // One transaction carries one size limit. A recipient whose
-                // limit differs from those already accepted is deferred to
-                // a separate transaction (RFC 5321 §4.5.3.1.10), so one
-                // tenant's lower limit can never cause mail to another
-                // tenant to be refused.
-                if !txn.rcpt_to.is_empty() && limit != txn.limit {
-                    info!(
-                        rcpt = %addr,
-                        limit,
-                        transaction_limit = txn.limit,
-                        "recipient deferred: different message size limit"
-                    );
-                    return smtp::Control::tempfail(
-                        b"452 4.5.3 Recipient has a different size limit; send it in a separate transaction\r\n",
-                    );
-                }
-                if let Some(reply) = self
-                    .check_mailbox_quota(&addr, &recipient.mailbox, recipient.quota_bytes)
-                    .await
-                {
-                    return reply;
-                }
-                let quota = self.cfg.storage.quota_for(recipient.quota_bytes);
-                let Some(txn) = self.txn.as_mut() else {
-                    return smtp::Control::reject(b"503 5.5.1 Error: need MAIL command\r\n");
-                };
-                txn.limit = limit;
-                if let Some(quota) = quota {
-                    let mailbox = recipient.mailbox.to_ascii_lowercase();
-                    if !txn.quotas.iter().any(|(m, _)| *m == mailbox) {
-                        txn.quotas.push((mailbox, quota));
-                    }
-                }
-                txn.rcpt_to.push(spool::SpoolRcpt {
-                    address: addr,
-                    mailbox: recipient.mailbox,
-                    user: recipient.user,
-                    public_key: recipient.public_key,
-                    key_generation: recipient.key_generation,
-                });
-                smtp::Control::accept(UserSession::OK)
-            }
+        match self.resolve_recipient(&addr).await {
+            AuthorityAnswer::Accept(recipient) => self.accept_recipient(addr, recipient).await,
             AuthorityAnswer::NotHosted => {
                 self.count_refusal();
                 info!(rcpt = %addr, domain = %domain, "relay access denied");
@@ -1288,12 +1194,16 @@ pub struct SessionConfig {
 }
 
 mod message;
+mod sasl;
+
+use sasl::AuthExchange;
 
 #[cfg(test)]
 mod tests {
     //! Session tests: the policy driven through `SmtpSession` methods and
     //! in-memory streams.
 
+    use super::sasl::{AUTH_BUSY, AUTH_TOO_MANY_FAILURES};
     use super::*;
     use crate::testutil::*;
 

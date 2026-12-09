@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::fsutil::DEBRIS_MIN_AGE;
-use crate::sink::{DeliverySink, on_blocking_pool};
+use crate::sink::{DeliverySink, deliver_all, on_blocking_pool};
 use crate::spool::SpoolQueue;
 
 /// What one drain pass did, for logging.
@@ -146,26 +146,9 @@ where
                 continue;
             }
         };
-        let mut all_delivered = true;
-        for rcpt in &meta.rcpt_to {
-            // The stored payload is the final message (trace headers
-            // included): deliver it as is.
-            if let Err(e) = sink
-                .deliver(rcpt, &meta.queue_id, Arc::clone(&payload))
-                .await
-            {
-                all_delivered = false;
-                tracing::warn!(
-                    queue_id = %meta.queue_id,
-                    recipient = %rcpt.address,
-                    mailbox = %rcpt.mailbox,
-                    error = %e,
-                    "delivery failed; message stays queued"
-                );
-            }
-        }
-
-        if all_delivered {
+        // The stored payload is the final message (trace headers
+        // included): delivered as is.
+        if deliver_all(sink, &meta.rcpt_to, &meta.queue_id, &payload).await {
             spool_op(spool, {
                 let queued = Arc::clone(&queued);
                 move |s| s.dequeue(&queued)

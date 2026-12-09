@@ -79,3 +79,41 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("blocking task failed: {e}"))?
 }
+
+/// Deliver the stored message `payload` (queue ID `queue_id`) to each of
+/// `recipients` through `sink`, one copy at a time: the one delivery loop
+/// the fast path and the drain share. Each copy is logged, a failure at
+/// `warn`; a failed copy doesn't stop the others.
+///
+/// Returns whether every copy was delivered, so the caller may dequeue
+/// the message. Otherwise it stays queued, and the drain's next attempt
+/// skips the copies already delivered (sinks are idempotent).
+pub(crate) async fn deliver_all(
+    sink: &dyn DeliverySink,
+    recipients: &[SpoolRcpt],
+    queue_id: &str,
+    payload: &Arc<[u8]>,
+) -> bool {
+    let mut all_delivered = true;
+    for rcpt in recipients {
+        match sink.deliver(rcpt, queue_id, Arc::clone(payload)).await {
+            Ok(()) => tracing::info!(
+                queue_id,
+                recipient = %rcpt.address,
+                mailbox = %rcpt.mailbox,
+                "message delivered"
+            ),
+            Err(e) => {
+                all_delivered = false;
+                tracing::warn!(
+                    queue_id,
+                    recipient = %rcpt.address,
+                    mailbox = %rcpt.mailbox,
+                    error = %e,
+                    "delivery failed; message stays queued"
+                );
+            }
+        }
+    }
+    all_delivered
+}

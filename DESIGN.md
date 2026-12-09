@@ -118,7 +118,10 @@ Inside `mx`:
 session.rs     UserSession: the SmtpSession policy (HELO, AUTH, MAIL, RCPT, DATA);
                SessionConfig: its settings; Transaction: one message's
                envelope, verdicts and data
-session/message.rs   end of data: header checks, DKIM, DMARC, spool, fast path
+session/message.rs   end of data: header checks, DKIM, From and grants, DMARC,
+                     spool, fast path (one method per step)
+session/sasl.rs      AUTH PLAIN/LOGIN exchanges (AuthExchange) and the
+                     credential check
 address.rs     envelope syntax: paths, ESMTP parameters, HELO, local-part rules
 headers.rs     end-of-data header policy: the single From:, its authors, bare CRs,
                field count, forged-verdict stripping, display-name claims

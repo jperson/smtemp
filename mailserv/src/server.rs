@@ -1,10 +1,11 @@
-//! The server: the privileged startup (TLS, DNS, AUTH, the listeners),
-//! the privilege drop, the accept loop and its connection limits, signal
-//! handling (graceful shutdown, credentials reload), and
-//! [`handle_connection`], which drives one session over its connection.
-//! It runs any [`SmtpSession`](smtp::SmtpSession), made for each
-//! connection by the closure given to [`Server::run`]; it doesn't build
-//! sessions itself.
+//! The server: the privileged startup (TLS, DNS, the listeners), the
+//! privilege drop, the accept loop and its connection limits, signal
+//! handling (graceful shutdown, and SIGHUP for the reload hooks it is
+//! given), and [`handle_connection`], which drives one session over its
+//! connection. It runs any [`SmtpSession`](smtp::SmtpSession), made for
+//! each connection by the closure given to [`Server::run`]; it doesn't
+//! build sessions, open stores or load credentials itself, and knows
+//! nothing of the policy (`mx`).
 
 use anyhow::Result;
 use std::collections::HashSet;
@@ -17,10 +18,10 @@ use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
+use crate::admission::Admission;
 use crate::config::Config;
 use crate::privdrop;
 use crate::tls::{build_tls_acceptor, load_resolver_ca, tls_handshake};
-use mx::{auth, fsutil, limit};
 use smtp::ListenerMode;
 use smtp::SmtpSession;
 
@@ -33,14 +34,16 @@ use smtp::SmtpSession;
 pub(crate) const CONNECTION_BACKSTOP_GRACE: Duration = Duration::from_secs(120);
 
 /// A server in its privileged startup phase: the configuration is
-/// resolved, and the TLS acceptor, the DNS client (with its resolver CA)
-/// and the AUTH credentials are loaded and every listener is bound, all
-/// with the starting privileges. [`Startup::drop_privileges`] gives the
-/// [`Server`] that runs.
+/// resolved, the TLS acceptor and the DNS client (with its resolver CA)
+/// are loaded and every listener is bound, all with the starting
+/// privileges. [`Startup::drop_privileges`] gives the [`Server`] that
+/// runs.
 ///
-/// The two steps are separate so the caller sets up its sessions'
-/// configuration in between: after the drop, so that the stores it opens belong to the
-/// service user.
+/// Between the two, the caller does its own privileged work: reading
+/// files only root may read (AUTH credentials) and creating the
+/// directories its stores will write ([`Startup::create_owned_dirs`]).
+/// The stores themselves are opened after the drop, so that they belong
+/// to the service user.
 pub struct Startup {
     /// The resolved configuration.
     config: Config,
@@ -55,8 +58,7 @@ impl Startup {
     ///
     /// # Errors
     ///
-    /// Unreadable or invalid TLS, CA or credentials files;
-    /// `--auth-senders` without credentials; an unknown service user; a
+    /// Unreadable or invalid TLS or CA files; an unknown service user; a
     /// failed bind.
     pub async fn prepare(config: Config) -> Result<Self> {
         // Anything created without an explicit mode is private to the
@@ -76,35 +78,62 @@ impl Startup {
         Ok(Startup { config, privileged })
     }
 
-    /// Drop to the service user (when running as root), first creating
-    /// the spool and maildir directories owned by it, and check the
-    /// storage paths. Everything after this runs without root.
+    /// The resolved configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Create each of `dirs` (and missing parents) owned by the service
+    /// user the server will drop to, private (`0700`), so the unprivileged
+    /// process can write the stores it opens there. Directories that
+    /// already exist are left alone. Without a privilege drop (not
+    /// running as root) nothing is done: the stores create their own
+    /// directories as the current user.
     ///
     /// # Errors
     ///
-    /// A storage directory can't be created, or the drop fails.
+    /// A directory can't be created or handed over.
+    pub fn create_owned_dirs(&self, dirs: &[&std::path::Path]) -> Result<()> {
+        let Some(id) = &self.privileged.drop_to else {
+            return Ok(());
+        };
+        for dir in dirs {
+            privdrop::create_owned_dir_all(dir, id.uid, id.gid).map_err(|e| {
+                anyhow::anyhow!("cannot create {} for user {}: {e}", dir.display(), id.user)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Drop to the service user (when running as root). Everything after
+    /// this runs without root.
+    ///
+    /// # Errors
+    ///
+    /// The drop fails.
     pub fn drop_privileges(self) -> Result<Server> {
         let Startup { config, privileged } = self;
         let Privileged {
             acceptor,
             dns_client,
-            auth,
             local_domains,
             drop_to,
             listeners,
         } = privileged;
-        drop_privileges(&config, drop_to.as_ref())?;
-        warn_storage_paths(&config);
+        drop_privileges(drop_to.as_ref())?;
         Ok(Server {
             config,
             acceptor,
             dns_client,
-            auth,
             local_domains,
             listeners,
+            reload_hooks: Vec::new(),
         })
     }
 }
+
+/// A hook run on SIGHUP (see [`Server::on_reload`]).
+type ReloadHook = Box<dyn Fn() + Send + Sync>;
 
 /// A server past its privilege drop: bound, and ready to serve the
 /// sessions it is given ([`Server::run`]). What startup loaded is
@@ -116,12 +145,12 @@ pub struct Server {
     acceptor: Option<Arc<TlsAcceptor>>,
     /// The shared DNS client.
     dns_client: Arc<dns::DnsClient>,
-    /// AUTH credentials and grants; SIGHUP reloads them.
-    auth: Option<Arc<auth::AuthConfig>>,
     /// `domain` plus `local-domains`, lowercased.
     local_domains: HashSet<String>,
     /// The bound listeners.
     listeners: Listeners,
+    /// What SIGHUP runs, in the order given ([`Server::on_reload`]).
+    reload_hooks: Vec<ReloadHook>,
 }
 
 impl Server {
@@ -140,17 +169,24 @@ impl Server {
         &self.local_domains
     }
 
-    /// The AUTH credentials, when configured. The server keeps them so
-    /// SIGHUP can reload them.
-    pub(crate) fn auth(&self) -> Option<&Arc<auth::AuthConfig>> {
-        self.auth.as_ref()
+    /// Run `hook` on every SIGHUP (after the hooks given before it), for
+    /// whatever the caller reloads: credentials, certificates, a store's
+    /// configuration. The hook runs in the accept loop, so it must return
+    /// at once: blocking work belongs in a task it spawns. Without any
+    /// hook, SIGHUP is logged and otherwise ignored (it never terminates
+    /// the server).
+    #[must_use]
+    pub fn on_reload(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.reload_hooks.push(Box::new(hook));
+        self
     }
 
     /// Accept connections until SIGTERM/SIGINT, each served by the
     /// session `new_session` returns for it, then shut down gracefully.
     /// The server-wide and per-IP connection limits apply before
     /// `new_session` is called. It runs in the connection's own task, not
-    /// in the accept loop. SIGHUP reloads the credentials file.
+    /// in the accept loop. SIGHUP runs the reload hooks
+    /// ([`Server::on_reload`]).
     ///
     /// # Errors
     ///
@@ -168,8 +204,8 @@ impl Server {
         // sessions are told through `shutdown_rx` (see `shutdown_signal`).
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut signals = ShutdownSignals::new()?;
-        // SIGHUP reloads the credentials file. Installing the handler
-        // also stops SIGHUP from terminating the process.
+        // SIGHUP runs the reload hooks. Installing the handler also stops
+        // SIGHUP from terminating the process.
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
         let signal = accept_loop(
@@ -200,65 +236,6 @@ impl Server {
     }
 }
 
-/// The accept loop's connection limits, applied before any session work.
-struct Admission {
-    /// Per-IP concurrency and connection-rate budgets.
-    limiter: Arc<limit::ConnectionLimiter>,
-    /// The server-wide connection cap (one permit per session).
-    global_capacity: Arc<tokio::sync::Semaphore>,
-    /// The pool of refusal tasks.
-    refuse_capacity: Arc<tokio::sync::Semaphore>,
-}
-
-impl Admission {
-    /// The limits `config` sets.
-    fn new(config: &Config) -> Self {
-        Admission {
-            limiter: Arc::new(limit::ConnectionLimiter::new(
-                config.max_conn_per_ip,
-                config.max_conn_rate_per_ip,
-                Duration::from_secs(60),
-            )),
-            global_capacity: Arc::new(tokio::sync::Semaphore::new(config.max_connections as usize)),
-            // Refusals must never run inline in the accept loop: each can
-            // take up to ~2.5 s (the courtesy write + drain), so an
-            // attacker holding the connection budgets could stall every
-            // subsequent accept and starve legitimate senders almost for
-            // free. Refusals run in spawned tasks, capped by this small
-            // permit pool; when it is exhausted the socket is simply
-            // closed.
-            refuse_capacity: Arc::new(tokio::sync::Semaphore::new(32)),
-        }
-    }
-}
-
-/// Warn about storage paths that would surprise an operator: relative
-/// ones, and directories other users can access.
-fn warn_storage_paths(config: &Config) {
-    for (what, dir) in [
-        ("spool", &config.spool_dir),
-        ("maildir", &config.maildir_dir),
-    ] {
-        let resolved = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
-        if std::path::Path::new(dir).is_relative() {
-            warn!(
-                what,
-                configured = %dir,
-                resolved = %resolved.display(),
-                "storage path is relative to the working directory; configure an absolute path"
-            );
-        }
-        if let Some(bits) = fsutil::shared_bits(&resolved) {
-            warn!(
-                what,
-                path = %resolved.display(),
-                open_bits = %format!("{bits:03o}"),
-                "storage directory is accessible to other users; consider chmod 700"
-            );
-        }
-    }
-}
-
 /// The listening sockets: the MX port, and the optional submission ports.
 pub(crate) struct Listeners {
     /// The MX listener (`port`, normally 25).
@@ -276,8 +253,6 @@ struct Privileged {
     acceptor: Option<Arc<TlsAcceptor>>,
     /// The shared DNS client (its resolver CA read here).
     dns_client: Arc<dns::DnsClient>,
-    /// AUTH credentials and grants (the file may be root-only).
-    auth: Option<Arc<auth::AuthConfig>>,
     /// `domain` plus `local-domains`, lowercased.
     local_domains: HashSet<String>,
     /// The service user, when running as root.
@@ -286,14 +261,14 @@ struct Privileged {
     listeners: Listeners,
 }
 
-/// Startup's privileged phase: TLS files, the resolver CA, the
-/// credentials file, the privilege plan, and binding every listener.
-/// Nothing here runs after the privilege drop.
+/// Startup's privileged phase: TLS files, the resolver CA, the privilege
+/// plan, and binding every listener. Nothing here runs after the
+/// privilege drop.
 ///
 /// # Errors
 ///
-/// Unreadable or invalid TLS, CA or credentials files; `--auth-senders`
-/// without credentials; an unknown service user; a failed bind.
+/// Unreadable or invalid TLS or CA files; an unknown service user; a
+/// failed bind.
 async fn prepare_privileged(config: &Config) -> Result<Privileged> {
     let acceptor = match (&config.tls_cert, &config.tls_key) {
         (Some(cert), Some(key)) => {
@@ -332,32 +307,6 @@ async fn prepare_privileged(config: &Config) -> Result<Privileged> {
         None => dns_client,
     });
 
-    // AUTH credentials are read here, while still privileged, so the file
-    // can be root-owned and private.
-    let auth = match &config.auth_users_file {
-        Some(path) => {
-            let path = std::path::Path::new(path);
-            let auth = auth::AuthConfig::load(path, config.auth_senders.as_deref())?;
-            info!(
-                file = %path.display(),
-                "AUTH PLAIN/LOGIN available ({} user(s))",
-                auth.user_count()
-            );
-            log_login_warnings(&auth);
-            Some(Arc::new(auth))
-        }
-        _ => {
-            if config
-                .auth_senders
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-            {
-                anyhow::bail!("--auth-senders needs --auth-users-file");
-            }
-            None
-        }
-    };
-
     let mut local_domains: HashSet<String> = match &config.local_domains {
         Some(spec) if !spec.is_empty() => spec
             .split(',')
@@ -388,17 +337,9 @@ async fn prepare_privileged(config: &Config) -> Result<Privileged> {
         Some(port) => Some(bind(&config.host, port).await?),
         None => None,
     };
-    if auth.is_some() && submission.is_none() && submissions.is_none() {
-        warn!(
-            "auth-users-file is set but no submission port is: AUTH is only offered on \
-             submission-port/submissions-port, so these logins can't be used"
-        );
-    }
-
     Ok(Privileged {
         acceptor,
         dns_client,
-        auth,
         local_domains,
         drop_to,
         listeners: Listeners {
@@ -409,21 +350,14 @@ async fn prepare_privileged(config: &Config) -> Result<Privileged> {
     })
 }
 
-/// Drop to the service user `drop_to` (when running as root), first
-/// creating the spool and maildir directories owned by it. Everything
+/// Drop to the service user `drop_to` (when running as root). Everything
 /// after this runs without root.
 ///
 /// # Errors
 ///
-/// A storage directory can't be created, or the drop fails.
-fn drop_privileges(config: &Config, drop_to: Option<&privdrop::Identity>) -> Result<()> {
+/// The drop fails.
+fn drop_privileges(drop_to: Option<&privdrop::Identity>) -> Result<()> {
     if let Some(id) = &drop_to {
-        // The service user must own the storage it writes: root creates
-        // any missing spool/maildir directories owned by it, then drops.
-        for dir in [&config.spool_dir, &config.maildir_dir] {
-            fsutil::create_owned_dir_all(std::path::Path::new(dir), id.uid, id.gid)
-                .map_err(|e| anyhow::anyhow!("cannot create {dir} for user {}: {e}", id.user))?;
-        }
         privdrop::drop_to(id)
             .map_err(|e| anyhow::anyhow!("could not drop root privileges: {e:#}"))?;
         info!(
@@ -435,20 +369,6 @@ fn drop_privileges(config: &Config, drop_to: Option<&privdrop::Identity>) -> Res
     }
     // Everything from here on (authority, spool, maildirs, every
     // connection) runs without root.
-
-    // A SIGHUP reload re-reads the credentials file as the current user;
-    // say now if that will fail, rather than at the first revocation.
-    if let Some(path) = &config.auth_users_file
-        && std::fs::File::open(path).is_err()
-    {
-        warn!(
-            file = %path,
-            "the credentials file isn't readable after dropping privileges, so SIGHUP \
-             can't reload it (logins change only on restart); make it root:<service group> \
-             mode 0640 to allow reloads"
-        );
-    }
-
     Ok(())
 }
 
@@ -476,7 +396,7 @@ fn log_listening(config: &Config) {
 
 /// Accept connections on every listener until a shutdown signal, applying
 /// the connection limits and spawning one task per connection, whose
-/// session `new_session` returns. SIGHUP reloads the credentials.
+/// session `new_session` returns. SIGHUP runs the reload hooks.
 ///
 /// Returns the name of the signal that stopped it.
 async fn accept_loop<F, S>(
@@ -502,7 +422,12 @@ where
             biased;
             signal = signals.recv() => break signal,
             Some(()) = hup.recv() => {
-                reload_credentials(server.auth().cloned());
+                if server.reload_hooks.is_empty() {
+                    info!("SIGHUP: nothing to reload");
+                }
+                for hook in &server.reload_hooks {
+                    hook();
+                }
                 continue;
             }
             accepted = listeners.mx.accept() => (accepted, ListenerMode::Mx),
@@ -673,67 +598,6 @@ impl ShutdownSignals {
             _ = self.int.recv() => "SIGINT",
         }
     }
-}
-
-/// Warn about logins in `auth` that are configured but weak or unusable:
-/// no sender grants (they can authenticate but not send), or a hash below
-/// OWASP's minimum cost.
-pub(crate) fn log_login_warnings(auth: &auth::AuthConfig) {
-    let unable = auth.users_without_grants();
-    if !unable.is_empty() {
-        warn!(
-            users = ?unable,
-            "AUTH users without --auth-senders grants can authenticate but not send"
-        );
-    }
-    let weak = auth.weak_hash_users();
-    if !weak.is_empty() {
-        warn!(
-            users = ?weak,
-            "AUTH password hashes below OWASP's minimum argon2id cost; \
-             re-hash with `mailserv hash-password`"
-        );
-    }
-}
-
-/// Handle a SIGHUP: reload the credentials in `auth` on the blocking
-/// pool, in a spawned task so the accept loop never waits, and log the
-/// outcome. A failed reload keeps the current logins. Without AUTH
-/// configured there is nothing to reload.
-pub(crate) fn reload_credentials(auth: Option<Arc<auth::AuthConfig>>) {
-    let Some(auth) = auth else {
-        info!("SIGHUP: no auth-users-file configured; nothing to reload");
-        return;
-    };
-    tokio::spawn(async move {
-        let reloaded = tokio::task::spawn_blocking({
-            let auth = Arc::clone(&auth);
-            move || auth.reload()
-        })
-        .await;
-        match reloaded {
-            Ok(Ok(summary)) => {
-                info!(
-                    users = summary.users,
-                    added = ?summary.added,
-                    removed = ?summary.removed,
-                    "credentials reloaded"
-                );
-                if !summary.orphaned_grants.is_empty() {
-                    warn!(
-                        users = ?summary.orphaned_grants,
-                        "--auth-senders grants for logins no longer in the credentials file \
-                         are inert; remove them before the next restart (they are a startup error)"
-                    );
-                }
-                log_login_warnings(&auth);
-            }
-            Ok(Err(e)) => {
-                error!(error = %format!("{e:#}"), "credentials reload failed; keeping the current logins");
-            }
-            Err(e) => error!(error = %e, "credentials reload panicked; keeping the current logins"),
-        }
-    });
 }
 
 /// Hand the refused connection `stream` to a spawned task that sends

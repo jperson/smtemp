@@ -44,14 +44,18 @@ async fn main() -> Result<()> {
         .with(bunyan_formatting_layer);
     tracing::subscriber::set_global_default(subscriber)?;
 
-    // Privileged: read the TLS key and credentials, bind the ports.
+    // Privileged: the server reads the TLS key and binds the ports; the
+    // policy reads the credentials and creates its storage directories
+    // for the service user.
     let config = mailserv::load_config(args).await?;
-    let server = mailserv::Startup::prepare(config)
-        .await?
-        .drop_privileges()?;
+    let startup = mailserv::Startup::prepare(config).await?;
+    let auth = mailserv::load_auth(startup.config())?;
+    mailserv::prepare_storage(&startup)?;
+    let server = startup.drop_privileges()?;
 
     // Unprivileged from here: the stores belong to the service user.
     let config = server.config();
+    let reload_credentials = mailserv::credentials_reloader(config, auth.clone());
     let spool = Arc::new(mx::DiskSpool::open(&config.spool_dir, None)?);
     let maildir = Arc::new(mx::MaildirSink::open(&config.maildir_dir)?);
     mx::sink::spawn_debris_sweep(Arc::clone(&maildir));
@@ -63,9 +67,10 @@ async fn main() -> Result<()> {
         spool,
         sink,
     };
-    let cfg = Arc::new(mailserv::mx_session_config(&server, stores));
+    let cfg = Arc::new(mailserv::mx_session_config(&server, stores, auth));
 
     server
+        .on_reload(reload_credentials)
         .run(move |connection| mx::UserSession::new(connection, Arc::clone(&cfg)))
         .await
 }

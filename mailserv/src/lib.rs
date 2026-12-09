@@ -7,11 +7,14 @@
 //!   drop, then the listeners, the accept loop, signals, and the
 //!   per-connection driver. [`Server::run`] takes a closure that returns
 //!   the session for each connection: any [`smtp::SmtpSession`];
-//! - [`Stores`], [`mx_session_config`] and [`authority_from_config`]: the
-//!   stock wiring of [`mx::UserSession`] from the configuration;
+//! - [`load_auth`], [`prepare_storage`], [`Stores`],
+//!   [`authority_from_config`], [`mx_session_config`] and
+//!   [`credentials_reloader`]: the stock wiring of [`mx::UserSession`]
+//!   from the configuration (the server itself knows nothing of `mx`);
 //! - `tls` and `privdrop`: certificates and handshakes, and dropping
 //!   root after binding.
 
+mod admission;
 mod compose;
 pub mod config;
 mod hashpw;
@@ -19,7 +22,10 @@ mod privdrop;
 mod server;
 mod tls;
 
-pub use compose::{Stores, authority_from_config, mx_session_config};
+pub use compose::{
+    Stores, authority_from_config, credentials_reloader, load_auth, mx_session_config,
+    prepare_storage,
+};
 pub use config::{Args, Command, Config, load as load_config};
 pub use server::{Server, Startup};
 

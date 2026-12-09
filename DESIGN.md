@@ -92,16 +92,22 @@ Inside `mailserv`:
 
 ```
 main.rs        the composition: load the config, Startup::prepare (privileged),
+               load_auth and prepare_storage (still privileged),
                drop_privileges, open the spool, sink and authority, start the
-               drain, then Server::run with a closure returning each session
+               drain, then Server::on_reload (credentials) and Server::run
+               with a closure returning each session
 lib.rs         the library: load_config, Startup, Server, the compose helpers,
                hash_password()
 config.rs      CLI flags, the TOML file, their merge (resolve_config), startup checks
-server.rs      Startup (TLS, resolver CA, credentials, binding) and Server
-               (accept_loop, connection limits, signals, graceful_shutdown,
-               handle_connection: drives one session over TCP/TLS). Generic
-               over the session type; builds no session and opens no store
-compose.rs     the stock wiring: Stores, mx_session_config, authority_from_config
+server.rs      Startup (TLS, resolver CA, binding; create_owned_dirs for the
+               caller) and Server (accept_loop, signals and reload hooks,
+               graceful_shutdown, handle_connection: drives one session over
+               TCP/TLS). Generic over the session type; builds no session,
+               opens no store, loads no credentials, and doesn't use `mx`
+admission.rs   the accept loop's limits: ConnectionLimiter (per-IP concurrency
+               and rate), the server-wide cap
+compose.rs     the stock wiring of mx: load_auth, prepare_storage, Stores,
+               authority_from_config, mx_session_config, credentials_reloader
 tls.rs         certificates, resolver CA, handshakes
 privdrop.rs, hashpw.rs   privileges, `hash-password`
 ```
@@ -131,7 +137,7 @@ sink.rs        where mail goes: DeliverySink, SinkFuture
 drain.rs       the retry engine: drain_at, spawn_drain, the retry schedule
 trace.rs       trace headers added at acceptance (Return-Path, Received,
                Authentication-Results)
-limit.rs       per-IP connection, DNS and AUTH-failure limits
+limit.rs       per-IP DNS, refused-recipient and AUTH-failure limits
 fsutil.rs      file modes, owned directories
 testutil.rs    test helpers (mock resolvers, in-memory stores), also for
                mailserv's tests through the `test-util` feature
@@ -186,7 +192,15 @@ connection's task once the connection limits have admitted it. The
 offered, the deadline and the shutdown signal. The stock `main` returns
 `mx::UserSession::new(connection, cfg)`; a custom server can return its own
 session type, or one that wraps `UserSession`, and can swap the spool, sink
-or authority in the `SessionConfig` it builds. `SmtpSession::closed` is
+or authority in the `SessionConfig` it builds.
+
+The server doesn't know the policy either: `mailserv::server` uses no `mx`
+item. What the policy needs done with root's privileges happens in `main`
+between `Startup::prepare` and `Startup::drop_privileges`: `load_auth` reads
+the credentials file, and `prepare_storage` has the server create the spool
+and maildir directories for the service user (`Startup::create_owned_dirs`).
+SIGHUP runs whatever hooks `main` registers with `Server::on_reload`; the
+stock one (`credentials_reloader`) reloads the credentials. `SmtpSession::closed` is
 called when the protocol loop ends (`UserSession` writes the session record
 there).
 
@@ -235,7 +249,9 @@ later, only stops a task stuck in a handshake or a write.
 - the process exits when every session has ended, after
   `shutdown-grace-ms`, or on a second signal.
 
-**SIGHUP** reloads the credentials file (§10). It never stops the server.
+**SIGHUP** runs the reload hooks given to `Server::on_reload`; the stock
+`main` registers one that reloads the credentials file (§10). It never stops
+the server.
 
 ### 4.1 Framing
 
@@ -803,9 +819,11 @@ the field before it, so a continuation after it belongs to no field.
   - Only `--domain` is required.
 - **Privileges.** Started as root, mailserv:
   1. binds the port;
-  2. reads the TLS key, resolver CA and AUTH credentials file (a SIGHUP
-     reload later reads the credentials again, as the service user);
-  3. creates missing storage directories owned by `--user`;
+  2. reads the TLS key and resolver CA (the server), then the AUTH
+     credentials file (`load_auth` in `main`; a SIGHUP reload later reads
+     it again, as the service user);
+  3. creates missing storage directories owned by `--user`
+     (`prepare_storage` in `main`, through `Startup::create_owned_dirs`);
   4. drops supplementary groups, gid and uid, and verifies that root can't
      be regained;
   5. only then opens the authority, spool and maildirs, and accepts

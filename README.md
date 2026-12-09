@@ -409,8 +409,9 @@ drill), see DEPLOYMENT.md Phase F.
 | `smtp-client` | Demo SMTP client |
 
 **Customizing.** The server is assembled in `mailserv/src/main.rs`: it
-opens the spool, delivery sink and recipient authority, then calls
-`Server::run` with a closure that returns the session for each
-connection. A different sink (for example one per domain, through
+does the policy's privileged steps (credentials, storage directories),
+drops privileges, opens the spool, delivery sink and recipient authority,
+registers the SIGHUP credentials reload, then calls `Server::run` with a
+closure that returns the session for each connection. A different sink (for example one per domain, through
 `mx::RoutingSink`), store or session policy is a change to `main.rs`, not
 to the server; see DESIGN.md §3.

@@ -1,16 +1,21 @@
 //! The stock composition: how `main` configures the built-in policy
-//! ([`UserSession`](mx::UserSession)) from a [`Server`]'s
-//! configuration.
-//! Nothing here is required. A custom `main` can call these, swap any
-//! part (another sink, another authority), or skip them and give
-//! give [`Server::run`] a closure returning its own session type.
+//! ([`UserSession`](mx::UserSession)) from the configuration: the
+//! privileged steps ([`load_auth`], [`prepare_storage`]), the stores, the
+//! session settings, and the SIGHUP credentials reload.
+//!
+//! Nothing here is required, and the server knows nothing of it. A
+//! custom `main` can call these, swap any part (another sink, another
+//! authority), or skip them and give [`Server::run`] a closure returning
+//! its own session type.
 
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crate::server::Server;
+use crate::config::Config;
+use crate::server::{Server, Startup};
+use mx::auth::AuthConfig;
 use mx::authority::{FileAuthority, RecipientResolver, StaticAuthority};
 use mx::session::{END_OF_DATA_DNS_DEADLINE, SessionConfig};
 use mx::sink::DeliverySink;
@@ -30,11 +35,15 @@ pub struct Stores {
     pub sink: Arc<dyn DeliverySink>,
 }
 
-/// The built-in policy's settings: `stores`, plus the limits and AUTH
-/// from `server`'s configuration. Also loads the Public Suffix List,
+/// The built-in policy's settings: `stores` and `auth` (from
+/// [`load_auth`]), plus the limits from `server`'s configuration. Also loads the Public Suffix List,
 /// starts the DNS metrics task, and warns when the disk is already below
 /// the free-space floor.
-pub fn mx_session_config(server: &Server, stores: Stores) -> SessionConfig {
+pub fn mx_session_config(
+    server: &Server,
+    stores: Stores,
+    auth: Option<Arc<AuthConfig>>,
+) -> SessionConfig {
     let config = server.config();
     let Stores {
         authority,
@@ -85,7 +94,7 @@ pub fn mx_session_config(server: &Server, stores: Stores) -> SessionConfig {
     SessionConfig {
         domain: config.domain.clone(),
         max_data: config.max_data_bytes,
-        auth: server.auth().cloned(),
+        auth,
         authority,
         dns: Arc::clone(server.dns()),
         dns_limit,
@@ -138,6 +147,174 @@ pub fn authority_from_config(server: &Server) -> Result<Arc<dyn RecipientResolve
     };
 
     Ok(authority)
+}
+
+/// Read the AUTH credentials file and the sender grants the
+/// configuration names (`auth-users-file`, `auth-senders`), or `None`
+/// when AUTH isn't configured.
+///
+/// Call it while still privileged, between [`Startup::prepare`] and
+/// [`Startup::drop_privileges`], so the file can be root-owned and
+/// private.
+///
+/// # Errors
+///
+/// The credentials file is unreadable or invalid, a grant is invalid, or
+/// `auth-senders` is set without `auth-users-file`.
+pub fn load_auth(config: &Config) -> Result<Option<Arc<AuthConfig>>> {
+    let Some(path) = &config.auth_users_file else {
+        if config
+            .auth_senders
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            anyhow::bail!("--auth-senders needs --auth-users-file");
+        }
+        return Ok(None);
+    };
+    let path = std::path::Path::new(path);
+    let auth = AuthConfig::load(path, config.auth_senders.as_deref())?;
+    info!(
+        file = %path.display(),
+        "AUTH PLAIN/LOGIN available ({} user(s))",
+        auth.user_count()
+    );
+    log_login_warnings(&auth);
+    if config.submission_port.is_none() && config.submissions_port.is_none() {
+        warn!(
+            "auth-users-file is set but no submission port is: AUTH is only offered on \
+             submission-port/submissions-port, so these logins can't be used"
+        );
+    }
+    Ok(Some(Arc::new(auth)))
+}
+
+/// The SIGHUP hook for [`Server::on_reload`] that reloads the credentials
+/// in `auth` (a failed reload keeps the current logins). Without AUTH
+/// configured it only logs that there is nothing to reload.
+///
+/// Make it after [`Startup::drop_privileges`]: it checks then that the
+/// service user can read the credentials file, and warns now if a reload
+/// would fail rather than at the first revocation.
+pub fn credentials_reloader(
+    config: &Config,
+    auth: Option<Arc<AuthConfig>>,
+) -> impl Fn() + Send + Sync + 'static {
+    if let (Some(_), Some(path)) = (&auth, &config.auth_users_file)
+        && std::fs::File::open(path).is_err()
+    {
+        warn!(
+            file = %path,
+            "the credentials file isn't readable after dropping privileges, so SIGHUP \
+             can't reload it (logins change only on restart); make it root:<service group> \
+             mode 0640 to allow reloads"
+        );
+    }
+    move || match &auth {
+        Some(auth) => reload_credentials(Arc::clone(auth)),
+        None => info!("SIGHUP: no auth-users-file configured; nothing to reload"),
+    }
+}
+
+/// Create the spool and maildir directories for the service user (see
+/// [`Startup::create_owned_dirs`]), and warn about storage paths that
+/// would surprise an operator. Call it while still privileged, before
+/// [`Startup::drop_privileges`].
+///
+/// # Errors
+///
+/// A directory can't be created.
+pub fn prepare_storage(startup: &Startup) -> Result<()> {
+    let config = startup.config();
+    startup.create_owned_dirs(&[
+        std::path::Path::new(&config.spool_dir),
+        std::path::Path::new(&config.maildir_dir),
+    ])?;
+    warn_storage_paths(config);
+    Ok(())
+}
+
+/// Warn about storage paths that would surprise an operator: relative
+/// ones, and directories other users can access.
+fn warn_storage_paths(config: &Config) {
+    for (what, dir) in [
+        ("spool", &config.spool_dir),
+        ("maildir", &config.maildir_dir),
+    ] {
+        let resolved = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+        if std::path::Path::new(dir).is_relative() {
+            warn!(
+                what,
+                configured = %dir,
+                resolved = %resolved.display(),
+                "storage path is relative to the working directory; configure an absolute path"
+            );
+        }
+        if let Some(bits) = mx::fsutil::shared_bits(&resolved) {
+            warn!(
+                what,
+                path = %resolved.display(),
+                open_bits = %format!("{bits:03o}"),
+                "storage directory is accessible to other users; consider chmod 700"
+            );
+        }
+    }
+}
+
+/// Warn about logins in `auth` that are configured but weak or unusable:
+/// no sender grants (they can authenticate but not send), or a hash below
+/// OWASP's minimum cost.
+fn log_login_warnings(auth: &AuthConfig) {
+    let unable = auth.users_without_grants();
+    if !unable.is_empty() {
+        warn!(
+            users = ?unable,
+            "AUTH users without --auth-senders grants can authenticate but not send"
+        );
+    }
+    let weak = auth.weak_hash_users();
+    if !weak.is_empty() {
+        warn!(
+            users = ?weak,
+            "AUTH password hashes below OWASP's minimum argon2id cost; \
+             re-hash with `mailserv hash-password`"
+        );
+    }
+}
+
+/// Reload the credentials in `auth` on the blocking pool, in a spawned
+/// task so the accept loop never waits, and log the outcome. A failed
+/// reload keeps the current logins.
+fn reload_credentials(auth: Arc<AuthConfig>) {
+    tokio::spawn(async move {
+        let reloaded = tokio::task::spawn_blocking({
+            let auth = Arc::clone(&auth);
+            move || auth.reload()
+        })
+        .await;
+        match reloaded {
+            Ok(Ok(summary)) => {
+                info!(
+                    users = summary.users,
+                    added = ?summary.added,
+                    removed = ?summary.removed,
+                    "credentials reloaded"
+                );
+                if !summary.orphaned_grants.is_empty() {
+                    warn!(
+                        users = ?summary.orphaned_grants,
+                        "--auth-senders grants for logins no longer in the credentials file \
+                         are inert; remove them before the next restart (they are a startup error)"
+                    );
+                }
+                log_login_warnings(&auth);
+            }
+            Ok(Err(e)) => {
+                error!(error = %format!("{e:#}"), "credentials reload failed; keeping the current logins");
+            }
+            Err(e) => error!(error = %e, "credentials reload panicked; keeping the current logins"),
+        }
+    });
 }
 
 /// Fast-path deliveries that may run at once, server-wide, after their

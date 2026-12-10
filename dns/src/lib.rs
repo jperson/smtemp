@@ -102,6 +102,15 @@ impl<T> Lookup<T> {
         }
     }
 
+    /// Returns the lookup with `f` applied to each found value.
+    pub fn map<U>(self, f: impl FnMut(T) -> U) -> Lookup<U> {
+        match self {
+            Lookup::Found(v) => Lookup::Found(v.into_iter().map(f).collect()),
+            Lookup::Absent => Lookup::Absent,
+            Lookup::TempError(reason) => Lookup::TempError(reason),
+        }
+    }
+
     /// Returns the found values, or an empty list when absent; `Err` with
     /// the reason for a temporary error. For callers that treat
     /// "nothing" and "absent" alike.
@@ -132,12 +141,14 @@ type DotStream = TlsStream<TcpStream>;
 mod cache;
 mod client;
 mod pipeline;
+mod resolver;
 mod single;
 mod stats;
 
 use cache::*;
 pub use client::*;
 pub use pipeline::*;
+pub use resolver::{RecordType, Resolver};
 pub use single::*;
 pub use stats::*;
 

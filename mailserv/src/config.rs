@@ -173,12 +173,12 @@ settings! {
     #[arg(long, value_name = "FILE")]
     auth_users_file: String,
 
-    /// Addresses each AUTH login may send as (MAIL FROM and every From:
-    /// author), as user=grant|grant entries (comma-separated); a grant is an
-    /// exact address or @domain. A login without an entry can't send.
-    /// Example: --auth-senders 'alice=alice@example.org|@example.net'
-    #[arg(long)]
-    auth_senders: String,
+    /// Sender grants file: what each AUTH login may send as (MAIL FROM
+    /// and every From: author), one user=grant|grant line per login; a
+    /// grant is an exact address or @domain. A login without a line can't
+    /// send. Read with --auth-users-file: at startup, and again on SIGHUP.
+    #[arg(long, value_name = "FILE")]
+    auth_senders_file: String,
 
     /// DNS resolver address (DNS-over-TLS on port 853) used for SPF,
     /// DKIM key, and DMARC lookups.
@@ -218,8 +218,8 @@ settings! {
 
     /// Recipient authority file (JSON): the hosted-domain list, per-
     /// domain policy modes, and the address-to-mailbox mapping. The
-    /// authoritative source for recipient policy; hot-reloaded on
-    /// change. Supersedes --local-domains when given. See the module
+    /// authoritative source for recipient policy; re-read on SIGHUP.
+    /// Supersedes --local-domains when given. See the module
     /// docs in authority.rs for the schema.
     #[arg(long, value_name = "FILE")]
     authority: String,
@@ -246,6 +246,13 @@ settings! {
         /// a flag.
         #[arg(skip)]
         auth_users: toml::Value,
+
+        /// The removed inline sender-grants key. Parsed only so that an
+        /// old config file is refused with a pointer to
+        /// `auth-senders-file`, rather than silently ignored (which would
+        /// leave every login unable to send). Not a flag.
+        #[arg(skip)]
+        auth_senders: toml::Value,
     }
 }
 
@@ -344,8 +351,9 @@ pub struct MxConfig {
     /// AUTH credentials file (see `mx::auth::AuthConfig::load`); reloaded
     /// on SIGHUP.
     pub auth_users_file: Option<String>,
-    /// Sender grants for AUTH logins (`mx::auth::SenderGrants` spec).
-    pub auth_senders: Option<String>,
+    /// Sender grants file for AUTH logins (`mx::auth::SenderGrants`);
+    /// reloaded on SIGHUP with the credentials.
+    pub auth_senders_file: Option<String>,
     /// Queue directory for accepted messages (default
     /// [`DEFAULT_SPOOL_DIR`]).
     pub spool_dir: String,
@@ -447,7 +455,8 @@ pub async fn load(args: Args) -> Result<Config> {
 ///
 /// No domain is configured, `max-dns-per-ip` is 0, `dns-connections` is
 /// outside `1..=dns::MAX_CONNECTIONS`, a group is given without a user,
-/// the file uses the removed `auth-users` key, the static authority is
+/// the file uses the removed `auth-users` or `auth-senders` key, the
+/// static authority is
 /// used on a privileged port, or the listeners are inconsistent (see
 /// [`check_listeners`]).
 pub(crate) fn resolve_config(cli: Args, file: Settings) -> Result<Config> {
@@ -457,6 +466,12 @@ pub(crate) fn resolve_config(cli: Args, file: Settings) -> Result<Config> {
             "the auth-users config key has been removed: put one user:hash line per login \
              (hash from `mailserv hash-password`) in a file readable only by root or the \
              service user, and set auth-users-file"
+        );
+    }
+    if s.auth_senders.is_some() {
+        anyhow::bail!(
+            "the auth-senders config key has been removed: put one user=grant|grant line per \
+             login in a file and set auth-senders-file (it is re-read on SIGHUP)"
         );
     }
     let server = ServerConfig {
@@ -517,7 +532,7 @@ pub(crate) fn resolve_config(cli: Args, file: Settings) -> Result<Config> {
             Some(n) => n,
         },
         auth_users_file: s.auth_users_file,
-        auth_senders: s.auth_senders,
+        auth_senders_file: s.auth_senders_file,
         spool_dir: s.spool_dir.unwrap_or_else(|| DEFAULT_SPOOL_DIR.to_string()),
         maildir_dir: s
             .maildir_dir
@@ -896,6 +911,15 @@ mod tests {
         assert!(!err.contains("secret"), "never echoes the old value: {err}");
 
         assert!(Args::try_parse_from(["mailserv", "--auth-users", "a:b"]).is_err());
+
+        // Likewise the inline grants, now a file.
+        let old: Settings = toml::from_str(r#"auth-senders = "alice=@example.org""#).unwrap();
+        let err = resolve_config(args(&[]), old).unwrap_err().to_string();
+        assert!(err.contains("auth-senders-file"), "{err}");
+        assert!(Args::try_parse_from(["mailserv", "--auth-senders", "a=@b.example"]).is_err());
+        let file: Settings = toml::from_str(r#"auth-senders-file = "/etc/s""#).unwrap();
+        let resolved = resolve_config(args(&[]), file).unwrap();
+        assert_eq!(resolved.mx.auth_senders_file.as_deref(), Some("/etc/s"));
     }
 
     /// `user`, `group` and `shutdown-grace-ms` resolve CLI > file;

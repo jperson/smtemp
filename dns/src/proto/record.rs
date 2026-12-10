@@ -77,8 +77,8 @@ impl DnsResourceRecord {
     }
 }
 
-/// Parsed record data, typed by record type. Types the verifier needs
-/// (A, MX, PTR, TXT) carry parsed values; the rest carry enough to round-
+/// Parsed record data, typed by record type. Types the lookups need
+/// (A, AAAA, MX, PTR, TXT) carry parsed values; the rest carry enough to round-
 /// trip. Parsing never panics on malformed rdata (see [`QType::try_from`]).
 #[derive(PartialEq, Eq, Debug, Clone, Serialize)]
 pub enum QType {
@@ -117,6 +117,8 @@ pub enum QType {
     /// Text record: all character-strings concatenated (DKIM keys and
     /// SPF records span multiple strings).
     TXT(String),
+    /// IPv6 address record (RFC 3596).
+    AAAA(Ipv6Addr),
     /// Unrecognized record type (or OPT): rdata not parsed, and
     /// serialized as empty.
     EMPTY,
@@ -254,6 +256,15 @@ impl QType {
                 }
                 QType::TXT(value)
             }
+            28 => {
+                if offset + 16 > end {
+                    return Err(anyhow!("AAAA rdata truncated"));
+                }
+                let octets: [u8; 16] = slice(data, offset, offset + 16)?
+                    .try_into()
+                    .map_err(|_| anyhow!("AAAA rdata truncated"))?;
+                QType::AAAA(Ipv6Addr::from(octets))
+            }
             _ => QType::EMPTY,
         })
     }
@@ -315,6 +326,7 @@ impl QType {
                 }
                 data
             }
+            QType::AAAA(ipv6) => ipv6.octets().to_vec(),
             _ => vec![],
         })
     }

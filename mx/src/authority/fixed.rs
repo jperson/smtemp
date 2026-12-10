@@ -5,7 +5,7 @@
 //! routes to itself. Footgun: that accepts any address, so never use it on
 //! an internet-facing server.
 
-use super::{AuthorityUnavailable, Recipient, RecipientResolver, Resolution};
+use super::{AuthorityUnavailable, Recipient, RecipientResolver, Resolution, ResolveFuture};
 use crate::address::split_address;
 
 /// The fallback authority: every local-part at a hosted domain is
@@ -36,7 +36,14 @@ impl RecipientResolver for StaticAuthority {
         "static"
     }
 
-    fn resolve(&self, address: &str) -> Result<Resolution, AuthorityUnavailable> {
+    fn resolve<'a>(&'a self, address: &'a str) -> ResolveFuture<'a> {
+        Box::pin(std::future::ready(self.lookup(address)))
+    }
+}
+
+impl StaticAuthority {
+    /// The in-memory lookup behind [`RecipientResolver::resolve`].
+    fn lookup(&self, address: &str) -> Result<Resolution, AuthorityUnavailable> {
         let addr = address.trim().to_ascii_lowercase();
         let Some((_, domain)) = split_address(&addr) else {
             return Err(AuthorityUnavailable(format!(
@@ -64,15 +71,15 @@ mod tests {
 
     /// The static fallback: every local-part at a hosted domain accepts,
     /// case-insensitively; other domains are not hosted.
-    #[test]
-    fn static_authority_accepts_any_local_part() {
+    #[tokio::test]
+    async fn static_authority_accepts_any_local_part() {
         let authority = StaticAuthority::new(vec!["Example.ORG".into(), "example.net".into()]);
         assert!(matches!(
-            authority.resolve("Anything@EXAMPLE.org").unwrap(),
+            authority.resolve("Anything@EXAMPLE.org").await.unwrap(),
             Resolution::Accept(_)
         ));
         assert_eq!(
-            authority.resolve("x@foreign.example").unwrap(),
+            authority.resolve("x@foreign.example").await.unwrap(),
             Resolution::NotHosted
         );
     }

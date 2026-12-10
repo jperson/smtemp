@@ -290,9 +290,9 @@ dependencies = [
 name = "dmarc"
 version = "0.1.0"
 dependencies = [
+ "dns",
  "domain",
  "serde",
- "spf",
  "thiserror",
 ]
 
@@ -1150,7 +1150,6 @@ dependencies = [
 name = "smtp"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64",
  "tokio",
 ]

@@ -24,7 +24,7 @@ optional. Send-side work is post-V1 (§6).
 |---|---|
 | SMTP core, STARTTLS, framing and smuggling defences | ✅ Done |
 | SPF, DKIM, DMARC verification (fail-closed) | ✅ Done: RFC 7208 lookup limits, PSL-based relaxed alignment, bounce alignment; our `Authentication-Results:` and display-name warnings on delivered mail |
-| Recipient authority (file-backed, hot-reloaded, `reject`/`catch-all`/`grace`, per-domain size limits, per-mailbox and per-domain quotas) | ✅ Done. A console-backed authority is not started (§5) |
+| Recipient authority (file-backed, reloaded on SIGHUP, `reject`/`catch-all`/`grace`, per-domain size limits, per-mailbox and per-domain quotas) | ✅ Done. A console-backed authority is not started (§5) |
 | Durable spool, maildir delivery, retry with backoff for 5 days, crash-debris sweep | ✅ Done, maildir directories fsynced and their `tmp/` swept |
 | Connection, per-IP and DNS limits; privilege drop; graceful shutdown | ✅ Done, with per-mailbox quotas (authority file, server default) and a free-disk floor. Recipient probing limited per connection and per IP |
 | Submission (587 STARTTLS, 465 implicit TLS) with AUTH and sender grants | ✅ Done: AUTH only on submission listeners and required there; argon2id-hashed credentials file reloaded on SIGHUP, attempt limits |
@@ -61,7 +61,8 @@ are argon2id hashes in a private file (`--auth-users-file`, made with
 `mailserv hash-password`), checked on the blocking pool, with an unknown
 login costing the same as a wrong password and failures limited per
 session (3) and per source IP (10 per 15 minutes). SIGHUP reloads the
-credentials file, so a login is revoked by removing it and reloading.
+credentials and sender grants files, so a login is revoked by removing it
+and reloading.
 
 - [ ] Decide whether the pilot enables submission at all. It is off unless
   a submission port is set.
@@ -132,7 +133,7 @@ One line per open item; DESIGN.md §13 has the impact of each.
 | Display names without an address, and lookalike characters, aren't checked | What users are shown | §2.4.4 |
 | The display-name warning is a header that mail clients don't show | What users are shown | §2.4.4 (a console UI) |
 | Sender grants read only at startup | Submission and AUTH | §6 |
-| SPF `a`/`mx` don't query AAAA; per-IP limits not aggregated per IPv6 /64 | Correctness; Abuse resistance | §6 (IPv6 readiness) |
+| Per-IP limits not aggregated per IPv6 /64; SPF `ptr` ignores IPv6 peers | Abuse resistance; Correctness | §6 (IPv6 readiness) |
 | `quarantine` delivered as normal mail | Correctness and delivery | Out of V1 scope (decided) |
 
 ---
@@ -244,16 +245,15 @@ addresses exist lives in the external console. Order: recipient authority
   - **Done:** a credentials file separate from the sender grants
     (`--auth-users-file`) holding argon2id hashes only, refused if other
     users can read it; never in argv; per-session and per-IP attempt
-    limits; reloaded on SIGHUP.
-  - **Next:** reload `--auth-senders` grants too (they live in the config,
-    which isn't reloaded); optionally make the attempt limits
-    configurable.
+    limits; reloaded on SIGHUP, with the sender grants file
+    (`--auth-senders-file`).
+  - **Next:** optionally make the attempt limits configurable.
   - **Two seams:** `CredentialVerifier` (later backed by the console) and
     `SenderAuthorizer` (stays in the app).
   - **Backend constraints:** fail closed for AUTH only (never block inbound
     delivery), TTL cache, revocation without restart, and timeouts plus a
     circuit breaker.
-- Sender grants from the console instead of `--auth-senders`.
+- Sender grants from the console instead of `--auth-senders-file`.
 - OAUTHBEARER.
 
 **Protocol:**
@@ -266,8 +266,8 @@ addresses exist lives in the external console. Order: recipient authority
 **Operations:**
 - DNS: resolver back-off when it's down, shared duplicate misses, IPv6
   resolver addresses, a second upstream.
-- IPv6 listener readiness: SPF AAAA lookups, and per-IP limits aggregated
-  per /64.
+- IPv6 listener readiness: per-IP limits aggregated per /64 (SPF `a`/`mx`
+  already query AAAA for IPv6 peers; `ptr` doesn't).
 - TLS hot reload, and SNI certificate selection.
 - A metrics endpoint to replace the log-only `dns stats` and `drain pass`.
 

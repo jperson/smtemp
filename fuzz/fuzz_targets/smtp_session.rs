@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use smtp::{Control, DataControl, SessionState, SmtpSession};
+use smtp::{Control, Conversation, DataControl, Limits, Reply, SmtpSession, reply};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 /// A policy that accepts everything, so every protocol path is reachable,
@@ -12,53 +12,53 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 struct AcceptAll;
 
 impl SmtpSession for AcceptAll {
-    async fn server_greet(&self) -> Vec<u8> {
-        b"220 fuzz\r\n".to_vec()
+    async fn server_greet(&self) -> Reply {
+        Reply::new(220, "fuzz")
     }
     async fn helo(&mut self, _ehlo: bool, _arg: &str) -> Control {
-        Control::accept(Self::OK)
+        Control::accept(reply::OK)
     }
     async fn mail_from(&mut self, _path: &str) -> Control {
-        Control::accept(Self::OK)
+        Control::accept(reply::OK)
     }
     async fn rcpt_to(&mut self, path: &str) -> Control {
         // Reach the Close path too.
         if path.contains("close") {
-            Control::close(b"421 bye\r\n")
+            Control::close(Reply::new(421, "bye"))
         } else {
-            Control::accept(Self::OK)
+            Control::accept(reply::OK)
         }
     }
     async fn start_data(&mut self) -> Control {
-        Control::accept(Self::SEND_DATA)
+        Control::accept(reply::SEND_DATA)
     }
     async fn recv_data(&mut self, line: &[u8]) -> DataControl {
         if line.len() > 1000 {
-            DataControl::Abort(b"552 too big\r\n".to_vec())
+            DataControl::Abort(Reply::new(552, "too big"))
         } else {
             DataControl::Continue
         }
     }
     async fn end_data(&mut self) -> Control {
-        Control::accept(Self::OK)
+        Control::accept(reply::OK)
     }
     async fn reset(&mut self) -> Control {
-        Control::accept(Self::OK)
+        Control::accept(reply::OK)
     }
     async fn starttls(&mut self) -> Control {
         // An upgrade would pause the loop; refuse it so the input keeps
         // flowing through one run.
-        Control::tempfail(b"454 no\r\n")
+        Control::refuse(Reply::new(454, "no"))
     }
     async fn tls_established(&mut self) {}
     async fn auth(&mut self, _mechanism: &str, _initial: Option<&[u8]>) -> Control {
-        Control::challenge(b"334 \r\n")
+        Control::challenge(Reply::new(334, ""))
     }
     async fn auth_line(&mut self, line: &[u8]) -> Control {
         if line.is_empty() {
-            Control::challenge(b"334 \r\n")
+            Control::challenge(Reply::new(334, ""))
         } else {
-            Control::accept(b"235 ok\r\n")
+            Control::accept(Reply::new(235, "ok"))
         }
     }
 }
@@ -72,16 +72,11 @@ fuzz_target!(|input: &[u8]| {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let session = tokio::spawn(async move {
             let mut stream = BufReader::new(server);
-            let peer = "127.0.0.1:25".parse().unwrap();
-            AcceptAll
-                .run(
-                    &mut stream,
-                    &peer,
-                    "fuzz",
-                    &1000,
-                    &mut SessionState::default(),
-                )
-                .await
+            let limits = Limits {
+                max_read: std::time::Duration::from_millis(1000),
+                ..Limits::default()
+            };
+            Conversation::new(AcceptAll, limits).run(&mut stream).await
         });
         // Write the input, then EOF; drain the replies so the server never
         // blocks on a full pipe.

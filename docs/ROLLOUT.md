@@ -115,9 +115,8 @@ account-fraud abuse.
   limits at the console, proof-of-work/captcha, domain reputation,
   reporting pipeline), but the MX must expose the signals (`recipient
   refused`, per-tenant volume) and allow a fast block.
-- **IPv6 readiness** (PLAN §6): SPF `a`/`mx` do not query AAAA and per-IP
-  limits are per address, so the MX is IPv4-only until `/64` aggregation
-  lands.
+- **IPv6 readiness** (PLAN §6): per-IP limits are per address, so the MX
+  is IPv4-only until `/64` aggregation lands.
 - **Abuse escalation**: an abuse contact per hosted domain, blocklist
   monitoring, a documented takedown path, and a kill switch that stops
   accepting mail for one domain without touching the rest.

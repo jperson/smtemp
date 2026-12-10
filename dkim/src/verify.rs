@@ -281,7 +281,7 @@ pub const MAX_SIGNED_HEADERS: usize = 256;
 /// recorded as that result's error); an empty result means the message
 /// had no parseable DKIM signature or could not be split into headers
 /// and body.
-pub async fn verify_dkim<'m>(raw: &'m [u8], resolver: &DnsClient) -> Vec<DkimResult<'m>> {
+pub async fn verify_dkim<'m, R: Resolver>(raw: &'m [u8], resolver: &R) -> Vec<DkimResult<'m>> {
     let keys = fetch_keys(raw, resolver).await;
     verify_with_keys(raw, &keys, unix_now())
 }
@@ -299,7 +299,7 @@ pub type KeyLookups = Vec<Result<DkimKeyRecord, DkimError>>;
 /// Returns one lookup per signature, in order (empty when the message has
 /// no parseable signature or can't be split into headers and body); pass
 /// it, with the same `raw`, to [`verify_with_keys`].
-pub async fn fetch_keys(raw: &[u8], resolver: &DnsClient) -> KeyLookups {
+pub async fn fetch_keys<R: Resolver>(raw: &[u8], resolver: &R) -> KeyLookups {
     let Ok(msg) = parse_raw_message(raw) else {
         return Vec::new();
     };
@@ -566,10 +566,9 @@ mod tests {
         assert!(!result.signature_ok);
     }
 
-    /// No matter how many signature headers a message carries, at most MAX_SIGNATURES are evaluated (each one
-    /// costs a DNS lookup, a body hash, and a public-key operation). The
-    /// resolver points at a closed local port, so every key lookup fails
-    /// fast and offline.
+    /// No matter how many signature headers a message carries, at most
+    /// MAX_SIGNATURES are evaluated (each one costs a DNS lookup, a body
+    /// hash, and a public-key operation). Every key lookup fails.
     #[tokio::test]
     async fn signature_count_is_capped() {
         let mut raw = Vec::new();
@@ -583,10 +582,10 @@ mod tests {
         }
         raw.extend_from_slice(b"From: a@example.org\r\n\r\nbody\r\n");
 
-        let resolver = DnsClient::with_timeout(
-            "127.0.0.1".parse().unwrap(),
-            std::time::Duration::from_millis(500),
-        );
+        let resolver = crate::fixtures::TxtFixture {
+            failing: true,
+            ..Default::default()
+        };
         let results = verify_dkim(&raw, &resolver).await;
         assert_eq!(results.len(), MAX_SIGNATURES);
         // The topmost signatures are the ones evaluated.

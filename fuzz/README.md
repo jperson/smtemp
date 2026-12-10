@@ -5,7 +5,7 @@ checks invariants as well as looking for crashes and hangs.
 
 | Target | What it feeds | Invariants checked |
 |---|---|---|
-| `smtp_session` | a whole client byte stream to the SMTP state machine (`smtp::SmtpSession::run`) | the session ends after EOF |
+| `smtp_session` | a whole client byte stream to the SMTP state machine (`smtp::Conversation::run`) | the session ends after EOF |
 | `headers` | a raw message to the shared header scanner, mailbox-list and RFC 2047 parsing (`mailparse`) and the end-of-data checks (`mx::headers`) | field spans are ordered, disjoint and inside the header block; stripping only removes bytes and is idempotent |
 | `dkim_tags` | a key record and a message to DKIM tag parsing, header selection, canonicalisation and verification | no panic |
 | `spf_record` | TXT text to the SPF parser and macro expansion | no panic |

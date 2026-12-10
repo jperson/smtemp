@@ -1,23 +1,20 @@
 //! SPF (RFC 7208): identity evaluation over an abstract DNS resolver.
 //!
 //! `check_host` implements the full mechanism set with the
-//! RFC 7208 §4.6.4 lookup budget. The [`SpfResolver`] trait decouples
-//! evaluation from DNS so tests run on fixtures and production runs on
-//! DNS-over-TLS ([`DotResolver`]).
+//! RFC 7208 §4.6.4 lookup budget. Evaluation is generic over
+//! [`dns::Resolver`], so tests run on fixtures and production runs on the
+//! shared DNS-over-TLS client ([`dns::DnsClient`]).
 
 use anyhow::Result;
 use async_recursion::async_recursion;
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde::Serialize;
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
 
-use dns::DnsClient;
 pub use dns::Lookup;
-use dns::proto::QType;
+use dns::Resolver;
 
 /// The public module for the lexer and AST parser.
 pub mod parser;
@@ -175,25 +172,6 @@ impl Budget {
     }
 }
 
-/// The DNS lookups SPF evaluation needs, abstracted so evaluations can run
-/// against recorded fixtures in tests instead of live DNS.
-///
-/// Every lookup has three outcomes ([`Lookup`]): found, absent (NXDOMAIN,
-/// no records of the type, or a name with no valid wire form) and a
-/// temporary error, which callers must never mistake for "absent".
-pub trait SpfResolver {
-    /// TXT lookup (qtype 16): all strings concatenated by the codec,
-    /// which is what SPF records need (they live in one TXT record but
-    /// DKIM keys span multiple strings).
-    fn txt(&self, domain: &str) -> impl Future<Output = Lookup<String>> + Send;
-    /// A lookup (qtype 1): the IPv4 addresses of the domain.
-    fn a(&self, domain: &str) -> impl Future<Output = Lookup<Ipv4Addr>> + Send;
-    /// MX lookup (qtype 15): (preference, exchange) pairs in record order.
-    fn mx(&self, domain: &str) -> impl Future<Output = Lookup<(u16, String)>> + Send;
-    /// PTR lookup (qtype 12): the reverse-lookup names.
-    fn ptr(&self, domain: &str) -> impl Future<Output = Lookup<String>> + Send;
-}
-
 /// Unwrap the lookup of a DNS-querying term (the mechanism's own query):
 /// found values, or nothing (one void lookup, RFC 7208 §4.6.4).
 ///
@@ -225,96 +203,6 @@ fn plain_lookup<T>(lookup: Lookup<T>) -> std::result::Result<Vec<T>, SpfError> {
     }
 }
 
-/// [`SpfResolver`] over DNS-over-TLS. Each query is bounded by the
-/// client's per-query timeout; a resolver that stalls (or a black-holed
-/// route) produces a transient error instead of hanging the SMTP session.
-pub struct DotResolver {
-    /// The shared DNS client: pooled DNS-over-TLS connection and a
-    /// TTL-based result cache, shared across every consumer in the
-    /// process.
-    client: Arc<DnsClient>,
-}
-
-impl DotResolver {
-    /// A resolver for `server` with its own client and the default
-    /// 5-second per-query timeout. Prefer [`DotResolver::shared`] in a server:
-    /// one client per process means one pooled connection and one warm
-    /// cache instead of a fresh handshake per evaluation.
-    pub fn new(server: Ipv4Addr) -> Self {
-        DotResolver::with_timeout(server, Duration::from_secs(5))
-    }
-
-    /// A resolver for `server` with its own client and the per-query
-    /// timeout `timeout`.
-    pub fn with_timeout(server: Ipv4Addr, timeout: Duration) -> Self {
-        DotResolver {
-            client: Arc::new(DnsClient::with_timeout(server, timeout)),
-        }
-    }
-
-    /// Wrap the already-shared `client`. This is how a server should build
-    /// its resolver: the client pools the TLS connection and caches
-    /// results across every SPF, DKIM, and DMARC lookup in the process.
-    pub fn shared(client: Arc<DnsClient>) -> Self {
-        DotResolver { client }
-    }
-
-    /// Returns the underlying shared client, for consumers outside SPF
-    /// (the DKIM key lookup uses the same pooled connection and cache).
-    pub fn client(&self) -> Arc<DnsClient> {
-        Arc::clone(&self.client)
-    }
-}
-
-/// A name with no valid wire form (an empty label, a label over 63
-/// octets, or a name over 253) is looked up as [`Lookup::Absent`] without
-/// sending anything: RFC 7208 §4.3 treats a malformed domain like one
-/// that does not exist. As a temporary error it would give TempError
-/// (`451`) and an endless retry for a name that can never resolve.
-impl SpfResolver for DotResolver {
-    // The A qtype is checked on the wire against a mock DoT server by
-    // `wire::a_lookups_query_type_1_over_the_wire`.
-    async fn txt(&self, domain: &str) -> Lookup<String> {
-        // 0x10 = TXT.
-        self.client
-            .lookup(domain, 0x10, |r| match r {
-                QType::TXT(s) => Some(s),
-                _ => None,
-            })
-            .await
-    }
-
-    async fn a(&self, domain: &str) -> Lookup<Ipv4Addr> {
-        // 0x01 = A.
-        self.client
-            .lookup(domain, 0x01, |r| match r {
-                QType::A(ip) => Some(ip),
-                _ => None,
-            })
-            .await
-    }
-
-    async fn mx(&self, domain: &str) -> Lookup<(u16, String)> {
-        // 0x0F = MX.
-        self.client
-            .lookup(domain, 0x0F, |r| match r {
-                QType::MX(pref, label) => Some((pref, String::from(&label))),
-                _ => None,
-            })
-            .await
-    }
-
-    async fn ptr(&self, domain: &str) -> Lookup<String> {
-        // 0x0C = PTR.
-        self.client
-            .lookup(domain, 0x0C, |r| match r {
-                QType::PTR(label) => Some(String::from(&label)),
-                _ => None,
-            })
-            .await
-    }
-}
-
 /// Fetch the SPF record of `domain` through `resolver` and parse it with
 /// the macro context `subs`.
 ///
@@ -325,7 +213,7 @@ impl SpfResolver for DotResolver {
 ///
 /// [`SpfError::Temp`] for a failed lookup; [`SpfError::Perm`] for more
 /// than one `v=spf1` record or one that does not parse (RFC 7208 §3.2).
-pub async fn query_spf_record<R: SpfResolver + Sync>(
+pub async fn query_spf_record<R: Resolver>(
     resolver: &R,
     domain: &str,
     subs: &SpfMacroSubs,
@@ -387,7 +275,7 @@ pub async fn check_host<R>(
     helo: &Option<String>,
 ) -> std::result::Result<SpfResult, SpfError>
 where
-    R: SpfResolver + Sync,
+    R: Resolver,
 {
     check_host_within(resolver, peer, sender, domain, helo, EVALUATION_DEADLINE).await
 }
@@ -404,7 +292,7 @@ pub async fn check_host_within<R>(
     deadline: Duration,
 ) -> std::result::Result<SpfResult, SpfError>
 where
-    R: SpfResolver + Sync,
+    R: Resolver,
 {
     let mut budget = Budget::default();
     tokio::time::timeout(
@@ -436,7 +324,7 @@ async fn check_host_limited<R>(
     budget: &mut Budget,
 ) -> std::result::Result<SpfResult, SpfError>
 where
-    R: SpfResolver + Sync,
+    R: Resolver,
 {
     let mut result: Option<SpfResult> = None;
     let mut redirect: Option<&SpfModifier> = None;
@@ -529,10 +417,39 @@ fn check_ipv6(peer: IpAddr, ip: &Ipv6Net, result: &SpfResult) -> Option<SpfResul
     }
 }
 
+/// The addresses of `name` in `peer`'s family: A records for an IPv4
+/// peer, AAAA for an IPv6 one (RFC 7208 §5.3: "an A or AAAA lookup is
+/// performed, depending on the type of `<ip>`").
+async fn peer_family_lookup<R: Resolver>(resolver: &R, peer: IpAddr, name: &str) -> Lookup<IpAddr> {
+    match peer {
+        IpAddr::V4(_) => resolver.a(name).await.map(IpAddr::V4),
+        IpAddr::V6(_) => resolver.aaaa(name).await.map(IpAddr::V6),
+    }
+}
+
+/// Whether `peer` is inside the network of `ip` widened to `cidr`'s
+/// prefix length for their family (an address of the other family never
+/// matches).
+///
+/// # Errors
+///
+/// [`SpfError::Perm`] for an invalid prefix length.
+fn in_widened(peer: IpAddr, ip: IpAddr, cidr: DualCidr) -> std::result::Result<bool, SpfError> {
+    Ok(match (peer, ip) {
+        (IpAddr::V4(peer), IpAddr::V4(ip)) => Ipv4Net::new(ip, cidr.v4)
+            .map_err(|_| SpfError::Perm)?
+            .contains(&peer),
+        (IpAddr::V6(peer), IpAddr::V6(ip)) => Ipv6Net::new(ip, cidr.v6)
+            .map_err(|_| SpfError::Perm)?
+            .contains(&peer),
+        _ => false,
+    })
+}
+
 /// `a` / `a:domain` / `a:domain/cidr` (RFC 7208 Section 5.3): match `peer`
-/// against the A records of the target domain `d` (the caller substitutes
-/// the current domain for an empty domain-spec), each widened to
-/// `cidr.v4`.
+/// against the addresses of the target domain `d` in its family (A for
+/// IPv4, AAAA for IPv6; the caller substitutes the current domain for an
+/// empty domain-spec), each widened to `cidr`.
 ///
 /// Returns `Some(m)` on a match, `None` otherwise.
 ///
@@ -540,7 +457,7 @@ fn check_ipv6(peer: IpAddr, ip: &Ipv6Net, result: &SpfResult) -> Option<SpfResul
 ///
 /// [`SpfError::Temp`] for a failed lookup; the budget's limits; or
 /// [`SpfError::Perm`] for an invalid prefix length.
-async fn check_a_record<R: SpfResolver + Sync>(
+async fn check_a_record<R: Resolver>(
     resolver: &R,
     peer: IpAddr,
     d: &str,
@@ -549,31 +466,31 @@ async fn check_a_record<R: SpfResolver + Sync>(
     budget: &mut Budget,
 ) -> std::result::Result<Option<SpfResult>, SpfError> {
     budget.spend()?;
-    let ips = term_lookup(resolver.a(d).await, budget)?;
+    let ips = term_lookup(peer_family_lookup(resolver, peer, d).await, budget)?;
 
     for ip in ips {
-        // The mechanism's ip4-cidr-length applies to every address.
-        let ipn = Ipv4Net::new(ip, cidr.v4).map_err(|_| SpfError::Perm)?;
-        if let Some(r) = check_ipv4(peer, &ipn, m) {
-            return Ok(Some(r));
+        // The mechanism's cidr-length applies to every address.
+        if in_widened(peer, ip, cidr)? {
+            return Ok(Some(*m));
         }
     }
     Ok(None)
 }
 
-/// `mx` (RFC 7208 Section 5.4): match `peer` against the A records of
-/// each MX exchange of `d`, widened to `cidr.v4`. The mechanism is one
-/// budgeted lookup (and a void one when `d` has no MX); the exchanges'
-/// address lookups are capped at [`MAX_ADDRESS_LOOKUPS`] per mechanism
-/// instead (RFC 7208 §4.6.4), and an exchange without A records (an
-/// IPv6-only host) is not a void lookup.
+/// `mx` (RFC 7208 Section 5.4): match `peer` against the addresses (in
+/// its family, as for `a`) of each MX exchange of `d`, widened to `cidr`.
+/// The mechanism is one budgeted lookup (and a void one when `d` has no
+/// MX); the exchanges' address lookups are capped at
+/// [`MAX_ADDRESS_LOOKUPS`] per mechanism instead (RFC 7208 §4.6.4), and
+/// an exchange without addresses of the peer's family is not a void
+/// lookup.
 ///
 /// Returns `Some(m)` on a match, `None` otherwise.
 ///
 /// # Errors
 ///
 /// As for [`check_a_record`].
-async fn check_mx_record<R: SpfResolver + Sync>(
+async fn check_mx_record<R: Resolver>(
     resolver: &R,
     peer: IpAddr,
     d: &str,
@@ -590,11 +507,10 @@ async fn check_mx_record<R: SpfResolver + Sync>(
         return Err(SpfError::AddressLimit(MAX_ADDRESS_LOOKUPS));
     }
     for (_, exchange) in mxs {
-        let ips = plain_lookup(resolver.a(&exchange).await)?;
+        let ips = plain_lookup(peer_family_lookup(resolver, peer, &exchange).await)?;
         for ip in ips {
-            let ipn = Ipv4Net::new(ip, cidr.v4).map_err(|_| SpfError::Perm)?;
-            if let Some(r) = check_ipv4(peer, &ipn, m) {
-                return Ok(Some(r));
+            if in_widened(peer, ip, cidr)? {
+                return Ok(Some(*m));
             }
         }
     }
@@ -614,7 +530,7 @@ async fn check_mx_record<R: SpfResolver + Sync>(
 /// # Errors
 ///
 /// [`SpfError::Temp`] for a failed lookup, or the budget's limits.
-async fn check_ptr_record<R: SpfResolver + Sync>(
+async fn check_ptr_record<R: Resolver>(
     resolver: &R,
     peer: IpAddr,
     d: &str,
@@ -658,7 +574,7 @@ async fn check_ptr_record<R: SpfResolver + Sync>(
 /// # Errors
 ///
 /// [`SpfError::Temp`] for a failed lookup, or the budget's limits.
-async fn check_exists<R: SpfResolver + Sync>(
+async fn check_exists<R: Resolver>(
     resolver: &R,
     d: &str,
     budget: &mut Budget,
@@ -676,7 +592,7 @@ async fn check_exists<R: SpfResolver + Sync>(
 /// verdict) or fails (TempError/PermError, mapped from its error), `None`
 /// when it does not match (evaluation continues to the next directive).
 /// DNS-dependent mechanisms consume the shared `budget`.
-async fn check_directive<R: SpfResolver + Sync>(
+async fn check_directive<R: Resolver>(
     resolver: &R,
     domain: &str,
     peer: IpAddr,
@@ -751,13 +667,15 @@ async fn check_directive<R: SpfResolver + Sync>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    /// Fixture-backed [`SpfResolver`]: a miss on TXT is a name with no SPF
+    /// Fixture-backed [`Resolver`]: a miss on TXT is a name with no SPF
     /// record (empty), matching how tests treat unrecorded domains.
     #[derive(Default, Clone)]
     struct MockResolver {
         txt: HashMap<String, Vec<String>>,
         a: HashMap<String, Vec<Ipv4Addr>>,
+        aaaa: HashMap<String, Vec<Ipv6Addr>>,
         mx: HashMap<String, Vec<(u16, String)>>,
         ptr: HashMap<String, Vec<String>>,
         /// Names whose every lookup is a temporary error (SERVFAIL).
@@ -778,12 +696,15 @@ mod tests {
         }
     }
 
-    impl SpfResolver for MockResolver {
+    impl Resolver for MockResolver {
         async fn txt(&self, domain: &str) -> Lookup<String> {
             self.answer(&self.txt, domain)
         }
         async fn a(&self, domain: &str) -> Lookup<Ipv4Addr> {
             self.answer(&self.a, domain)
+        }
+        async fn aaaa(&self, domain: &str) -> Lookup<Ipv6Addr> {
+            self.answer(&self.aaaa, domain)
         }
         async fn mx(&self, domain: &str) -> Lookup<(u16, String)> {
             self.answer(&self.mx, domain)
@@ -831,7 +752,7 @@ mod tests {
     /// Evaluate `check_host()` for a test sender: lowercases the
     /// domain, builds the identity, and unwraps the result for direct
     /// assertions.
-    async fn check<R: SpfResolver + Sync>(
+    async fn check<R: Resolver>(
         resolver: &R,
         peer: &str,
         sender: &str,
@@ -854,7 +775,7 @@ mod tests {
         delay: std::time::Duration,
     }
 
-    impl SpfResolver for SlowResolver {
+    impl Resolver for SlowResolver {
         async fn txt(&self, domain: &str) -> Lookup<String> {
             tokio::time::sleep(self.delay).await;
             self.inner.txt(domain).await
@@ -862,6 +783,10 @@ mod tests {
         async fn a(&self, domain: &str) -> Lookup<Ipv4Addr> {
             tokio::time::sleep(self.delay).await;
             self.inner.a(domain).await
+        }
+        async fn aaaa(&self, domain: &str) -> Lookup<Ipv6Addr> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.aaaa(domain).await
         }
         async fn mx(&self, domain: &str) -> Lookup<(u16, String)> {
             tokio::time::sleep(self.delay).await;
@@ -1175,6 +1100,37 @@ mod tests {
         assert_eq!(result.unwrap(), SpfResult::Fail);
     }
 
+    /// RFC 7208 §5.3/§5.4: for an IPv6 peer, `a` and `mx` match AAAA
+    /// records (widened to the `//` prefix length); for an IPv4 peer, A
+    /// records, as before. Neither family matches the other's records.
+    #[tokio::test]
+    async fn a_and_mx_match_the_peers_address_family() {
+        let mut m = MockResolver::default();
+        let domain = "v6.example";
+        m.txt
+            .insert(domain.into(), vec!["v=spf1 a//64 mx -all".into()]);
+        m.a.insert(domain.into(), vec!["192.0.2.1".parse().unwrap()]);
+        m.aaaa
+            .insert(domain.into(), vec!["2001:db8:1::1".parse().unwrap()]);
+        m.mx.insert(domain.into(), vec![(10, "mx.v6.example".into())]);
+        m.aaaa.insert(
+            "mx.v6.example".into(),
+            vec!["2001:db8:2::25".parse().unwrap()],
+        );
+
+        for (peer, expected) in [
+            ("2001:db8:1::abcd", SpfResult::Pass), // a, inside the /64
+            ("2001:db8:2::25", SpfResult::Pass),   // mx, exact
+            ("2001:db8:2::26", SpfResult::Fail),   // mx is /128 by default
+            ("2001:db8:3::1", SpfResult::Fail),
+            ("192.0.2.1", SpfResult::Pass), // a, IPv4 as before
+            ("192.0.2.2", SpfResult::Fail),
+        ] {
+            let result = check(&m, peer, "x@v6.example", domain).await;
+            assert_eq!(result, Ok(expected), "{peer}");
+        }
+    }
+
     /// RFC 7208 §4.6.4 for `mx`: the mechanism is one term, its address
     /// lookups don't count against the 10 (so nine `mx` mechanisms with
     /// four exchanges each still evaluate), exchanges without A records
@@ -1442,107 +1398,32 @@ mod tests {
             .unwrap();
         assert_eq!(SpfResult::Fail, result);
     }
-
-    /// A stalled DNS server must surface as a transient error after the
-    /// resolver timeout, not hang the evaluation (or the SMTP session).
-    #[tokio::test]
-    async fn dot_resolver_query_times_out() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Accept connections and never respond: the TLS handshake stalls.
-        tokio::spawn(async move {
-            if let Ok((sock, _)) = listener.accept().await {
-                let _ = sock;
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
-
-        let resolver = DotResolver::with_timeout(
-            match addr.ip() {
-                std::net::IpAddr::V4(ip) => ip,
-                _ => panic!("test uses v4"),
-            },
-            Duration::from_millis(200),
-        );
-        let start = std::time::Instant::now();
-        let result = resolver.txt("example.test").await;
-        assert!(
-            matches!(result, Lookup::TempError(_)),
-            "the stalled query must fail: {result:?}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "the query must give up after the timeout, not hang"
-        );
-    }
 }
 
 #[cfg(test)]
 mod wire {
     use super::*;
     use dns::DnsClient;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A name with no valid wire form is answered as
-    /// "no records" without any network traffic (RFC 7208 §4.3: a
-    /// malformed domain is treated like one that doesn't exist), rather
-    /// than a transient error (TempError, 451, retried forever) or a
-    /// 5 s timeout. The client points at a closed local port, so any
-    /// attempt to send would fail the test.
+    /// A MAIL FROM domain with no valid wire form evaluates to SPF None
+    /// at once, without any network traffic (RFC 7208 §4.3: a malformed
+    /// domain is treated like one that doesn't exist), rather than a
+    /// transient error (TempError, 451, retried forever) or a 5 s
+    /// timeout. The client points at a closed local port, so any attempt
+    /// to send would fail the test. (The client's lookups themselves are
+    /// tested in `dns`.)
     #[tokio::test]
     async fn invalid_names_are_empty_answers_not_temperrors() {
-        let client = Arc::new(DnsClient::with_timeout(
-            "127.0.0.1".parse().unwrap(),
-            Duration::from_secs(30),
-        ));
-        let resolver = DotResolver::shared(Arc::clone(&client));
+        let client = DnsClient::with_timeout("127.0.0.1".parse().unwrap(), Duration::from_secs(30));
         let long = format!("{}.example.com", "x".repeat(64));
 
         let started = std::time::Instant::now();
-        assert_eq!(resolver.txt(&long).await, Lookup::Absent);
-        assert_eq!(resolver.a("a..b.example").await, Lookup::Absent);
-        assert_eq!(resolver.mx(&long).await, Lookup::Absent);
-        assert_eq!(resolver.ptr(&long).await, Lookup::Absent);
-
-        // A MAIL FROM domain with an over-long label: SPF None, at once.
         let peer: IpAddr = "192.0.2.1".parse().unwrap();
-        let result = check_host(&resolver, peer, &format!("a@{long}"), long.clone(), &None).await;
+        let result = check_host(&client, peer, &format!("a@{long}"), long.clone(), &None).await;
         assert_eq!(result, Ok(SpfResult::None));
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(client.stats().connects, 0, "nothing may be sent");
-    }
-
-    /// `DotResolver::a()` must query **type 1 (A)**: with any other type,
-    /// `a`/`mx`/`ptr`/`exists` would never match and every lookup would
-    /// count as void. This test runs the resolver against a real mock DoT
-    /// server and asserts the qtype that went over the wire, plus that the
-    /// A answer actually comes back.
-    #[tokio::test]
-    async fn a_lookups_query_type_1_over_the_wire() {
-        // Answer every query with one A record, and record the qtype that
-        // went over the wire.
-        let qtypes = Arc::new(AtomicU32::new(0));
-        let seen = Arc::clone(&qtypes);
-        let mock = dns::testing::MockDot::spawn(move |q| {
-            seen.fetch_add(u32::from(q.record_type), Ordering::SeqCst);
-            dns::testing::MockAnswer::a("192.0.2.1".parse().unwrap())
-        })
-        .await;
-        let client = mock.client(Duration::from_secs(5));
-        let resolver = DotResolver::shared(Arc::new(client));
-
-        let ips = resolver.a("example.test").await;
-        assert_eq!(
-            ips,
-            Lookup::Found(vec!["192.0.2.1".parse::<Ipv4Addr>().unwrap()])
-        );
-        assert_eq!(
-            qtypes.load(Ordering::SeqCst),
-            1,
-            "the wire query must carry qtype 1 (A)"
-        );
     }
 }
 
@@ -1554,6 +1435,7 @@ mod wire {
 mod record_edge_case_tests {
     use super::*;
     use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     /// Fixture DNS: TXT from the map; fixed A and MX answers for
     /// `v.example`, `mx.v.example` and `other.example`; no PTR records.
@@ -1571,7 +1453,7 @@ mod record_edge_case_tests {
         }
     }
 
-    impl SpfResolver for Dns {
+    impl Resolver for Dns {
         async fn txt(&self, d: &str) -> Lookup<String> {
             found_or_absent(self.txt.get(d).cloned().unwrap_or_default())
         }
@@ -1588,6 +1470,9 @@ mod record_edge_case_tests {
                 "v.example" => vec![(10, "mx.v.example".to_string())],
                 _ => vec![],
             })
+        }
+        async fn aaaa(&self, _: &str) -> Lookup<Ipv6Addr> {
+            Lookup::Absent
         }
         async fn ptr(&self, _: &str) -> Lookup<String> {
             Lookup::Absent

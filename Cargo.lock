@@ -426,9 +426,9 @@ dependencies = [
 name = "dmarc"
 version = "0.1.0"
 dependencies = [
+ "dns",
  "domain",
  "serde",
- "spf",
  "thiserror",
  "tokio",
 ]
@@ -1470,7 +1470,6 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "smtp"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64",
  "tokio",
 ]

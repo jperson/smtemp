@@ -27,11 +27,13 @@
 //!   and mailbox public key, so payload encryption (not implemented yet)
 //!   can have its recipient key set at write time without a second lookup.
 //!
-//! Implementations: [`FileAuthority`] (a hot-reloaded JSON file, the
+//! Implementations: [`FileAuthority`] (a JSON file re-read on reload, the
 //! console's first API contract) and [`StaticAuthority`] (every
 //! local-part at a list of domains; testing only).
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 use thiserror::Error;
 
 mod file;
@@ -112,12 +114,22 @@ pub enum Resolution {
     },
 }
 
+/// The future [`RecipientResolver::resolve`] returns: boxed, so the trait
+/// can be used as `dyn RecipientResolver`, and `Send`, so the session can
+/// hold it across an `.await`.
+pub type ResolveFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Resolution, AuthorityUnavailable>> + Send + 'a>>;
+
 /// The recipient authority: consulted at RCPT time for every address.
 ///
-/// Methods are blocking (filesystem today, HTTP later) with the same
-/// convention as [`crate::spool::SpoolWriter`]: callers run them on the
-/// blocking pool and apply their own timeout, mapping both elapsed
-/// timeouts and `Err` to the fail-closed `451`.
+/// [`resolve`](RecipientResolver::resolve) is asynchronous and runs on the
+/// server's runtime, so an implementation must not block in it: a network
+/// authority awaits its client, and blocking work belongs on the blocking
+/// pool (`tokio::task::spawn_blocking`). [`FileAuthority`] never blocks
+/// here: it answers from memory, and reads its file only when reloaded.
+/// The caller
+/// applies its own timeout, and maps both an elapsed timeout and `Err` to
+/// the fail-closed `451`.
 pub trait RecipientResolver: Send + Sync {
     /// Returns the backend name for logs (e.g. `"file"`, `"static"`).
     fn name(&self) -> &str;
@@ -125,13 +137,10 @@ pub trait RecipientResolver: Send + Sync {
     /// Resolve one candidate recipient `address`, a full address
     /// (`local@domain`), matched case-insensitively.
     ///
-    /// Returns the authority's [`Resolution`]; "cannot receive mail" is a
-    /// [`Resolution::Refuse`], never an error.
-    ///
-    /// # Errors
-    ///
-    /// [`AuthorityUnavailable`] when the authority itself cannot be
-    /// consulted, or for a malformed address (no `@`), though the session
-    /// pre-checks syntax before calling.
-    fn resolve(&self, address: &str) -> Result<Resolution, AuthorityUnavailable>;
+    /// The future resolves to the authority's [`Resolution`]; "cannot
+    /// receive mail" is a [`Resolution::Refuse`], never an error. It
+    /// resolves to [`AuthorityUnavailable`] when the authority itself
+    /// cannot be consulted, or for a malformed address (no `@`), though
+    /// the session pre-checks syntax before calling.
+    fn resolve<'a>(&'a self, address: &'a str) -> ResolveFuture<'a>;
 }

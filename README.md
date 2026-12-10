@@ -104,7 +104,7 @@ Settings come from three sources; the first one that sets a value wins:
 
 | Flag / config key | Default | Description |
 |---|---|---|
-| `--authority` / `authority` | *(none)* | Recipient authority file (JSON; see [schema](#authority-file)). Hosted domains, per-domain policy, mailboxes. Hot-reloaded on change. **Use it in production.** |
+| `--authority` / `authority` | *(none)* | Recipient authority file (JSON; see [schema](#authority-file)). Hosted domains, per-domain policy, mailboxes. Re-read on `SIGHUP` (`systemctl reload mailserv`), not on change: publish, then reload. A reload that fails keeps the current policy (logged at `error`). **Use it in production.** |
 | `--local-domains` / `local-domains` | `--domain` | Comma-separated hosted domains for the no-authority fallback, which accepts every local-part. Ignored when `--authority` is set. |
 
 **Limits**
@@ -158,7 +158,7 @@ Settings come from three sources; the first one that sets a value wins:
 | Flag / config key | Default | Description |
 |---|---|---|
 | `--auth-users-file` / `auth-users-file` | *(none)* | Credentials for AUTH PLAIN/LOGIN, offered only on the submission ports over TLS: a file with one `user:hash` per line, where `hash` is an argon2id string from `mailserv hash-password` (`#` comments and blank lines allowed; a plaintext password is a startup error). Read at startup, before privileges are dropped, and again on `SIGHUP` (`systemctl reload mailserv`) as the service user, so for reloads make it owner root, group the service group, mode `0640` (startup warns when the service user can't read it). A file other users can access is a startup error. A reload that fails keeps the current logins; a login removed by a reload can no longer authenticate or send. Failed attempts are limited to 3 per session and 10 per source IP per 15 minutes (then `454`); an attempt that waits more than 5 s for a free password-check slot is also refused with `454`, counted as no failure. Port 25 never offers AUTH (`502`); without a submission port the logins can't be used, which is warned about. The old inline `auth-users` key is a startup error. |
-| `--auth-senders` / `auth-senders` | *(none)* | What each AUTH login may send as: `user=grant\|grant,…`, each grant an address (`alice@example.org`) or a whole domain (`@example.net`). An authenticated `MAIL FROM` outside the grants gets `553 5.7.1` (the null sender always does), and a `From:` author outside them gets `550 5.7.1`. A login with no grants can't send. Grants for an unknown login, or this flag without `--auth-users-file`, are startup errors. |
+| `--auth-senders-file` / `auth-senders-file` | *(none)* | What each AUTH login may send as: a file with one `user=grant\|grant\|…` line per login (`#` comments and blank lines allowed), each grant an address (`alice@example.org`) or a whole domain (`@example.net`). An authenticated `MAIL FROM` outside the grants gets `553 5.7.1` (the null sender always does), and a `From:` author outside them gets `550 5.7.1`. A login with no grants can't send. Read with `--auth-users-file`: at startup and again on `SIGHUP`, as one swap; a reload that fails keeps both. Grants for an unknown login, or this flag without `--auth-users-file`, are startup errors. The old inline `auth-senders` key is a startup error. |
 
 | Flag | Description |
 |---|---|
@@ -205,7 +205,7 @@ max-conn-duration-ms = 300000
 max-read-duration-ms = 15000
 shutdown-grace-ms = 60000
 
-# auth-users-file / auth-senders: leave unset (receive-only V1).
+# auth-users-file / auth-senders-file: leave unset (receive-only V1).
 ```
 
 ### Environment
@@ -312,8 +312,7 @@ RUST_LOG=info mailserv --config /etc/mailserv/mailserv.toml | jq   # or | bunyan
 ### Automated tests
 
 ```sh
-cargo test --workspace          # the full suite; 1 test is ignored
-cargo test -p dkim -- --ignored # the ignored one: fetches a real DKIM key over DoT
+cargo test --workspace          # the full suite
 cargo test -p spf               # one crate: smtp, spf, dkim, dmarc, mailparse, dns, domain, mx, mailserv
 ```
 
@@ -327,8 +326,7 @@ The suite has four layers (DESIGN.md §12):
 Every fixed security finding has a test that reproduces its attack.
 
 **Network.** The tests need nothing beyond loopback: every DNS-backed test
-runs against a local mock DNS-over-TLS resolver. The one exception is the
-`#[ignore]`d DKIM test, which fetches a live key.
+runs against a local mock DNS-over-TLS resolver or a fixture resolver.
 
 ### Fuzzing
 
@@ -412,7 +410,7 @@ drill), see DEPLOYMENT.md Phase F.
 does the policy's privileged steps (credentials, storage directories),
 drops privileges, opens the spool, delivery sink and recipient authority
 (`Stores::start` also starts the queue drain over that spool and sink),
-registers the SIGHUP credentials reload, then calls `Server::run` with a
+registers the SIGHUP reloads (credentials and grants, the authority), then calls `Server::run` with a
 closure that returns the session for each connection. A new option is
 added once, in `Settings` (`mailserv/src/config.rs`), and resolved into
 the server's or the policy's half of `Config`; a test fails until this

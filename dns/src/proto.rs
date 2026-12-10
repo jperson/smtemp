@@ -6,7 +6,7 @@
 use anyhow::{Result, anyhow};
 use ipnet::Ipv4Net;
 use serde::Serialize;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 mod edns;
 mod header;

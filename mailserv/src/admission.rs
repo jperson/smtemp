@@ -12,8 +12,9 @@
 //!   even if each connection is instant).
 //!
 //! A denied connection is answered with `421` (RFC 5321 §4.2.1: the
-//! client SHOULD retry later) and closed. Denied connections do not
-//! consume capacity.
+//! client SHOULD retry later) and closed, in a task of its own from a
+//! small pool ([`spawn_refusal`], [`refuse`]), never in the accept loop.
+//! Denied connections do not consume capacity.
 //!
 //! The fixed-window counter trades precision for simplicity and O(1)
 //! state per IP. Past `CONNECTION_SWEEP_AT` tracked IPs, a new IP
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 
 use crate::config::ServerConfig;
 
@@ -76,19 +78,25 @@ pub enum LimitReason {
 }
 
 impl LimitReason {
-    /// Returns the complete SMTP reply line (with CRLF) for the refusal:
-    /// a `421`, inviting the client to retry later.
-    pub fn reply(&self) -> &'static [u8] {
+    /// Returns the SMTP reply for the refusal: a `421`, inviting the
+    /// client to retry later.
+    pub fn reply(&self) -> smtp::Reply {
         match self {
-            LimitReason::TooManyConcurrent => {
-                b"421 4.7.0 Too many concurrent connections from your address; try again later\r\n"
-            }
-            LimitReason::RateLimited => {
-                b"421 4.7.0 Too many connections from your address; try again later\r\n"
-            }
+            LimitReason::TooManyConcurrent => smtp::Reply::new(
+                421,
+                "4.7.0 Too many concurrent connections from your address; try again later",
+            ),
+            LimitReason::RateLimited => smtp::Reply::new(
+                421,
+                "4.7.0 Too many connections from your address; try again later",
+            ),
         }
     }
 }
+
+/// The `421` for a connection refused because the server is at capacity.
+pub(crate) const SERVER_BUSY: smtp::Reply =
+    smtp::Reply::new(421, "4.7.0 Service not available, try again later");
 
 /// Per-IP bookkeeping: active connection count plus the fixed-window
 /// admission counter.
@@ -287,9 +295,73 @@ impl ConnectionLimiter {
     }
 }
 
+/// Hand the refused connection `stream` to a spawned task that sends
+/// `reply` and closes it (see [`refuse`]). Returns immediately, so a
+/// burst of refusals never stalls the accept loop. Bounded by the
+/// `capacity` permit pool; when it is saturated the socket is closed
+/// without the courtesy reply.
+pub(crate) fn spawn_refusal(
+    stream: TcpStream,
+    reply: smtp::Reply,
+    capacity: &Arc<tokio::sync::Semaphore>,
+) {
+    match Arc::clone(capacity).try_acquire_owned() {
+        Ok(permit) => {
+            tokio::spawn(async move {
+                refuse(stream, &reply).await;
+                drop(permit);
+            });
+        }
+        // Refusal capacity is saturated (an active flood): the fastest
+        // possible close is the only remaining courtesy.
+        Err(_) => drop(stream),
+    }
+}
+
+/// Size of the throwaway buffer [`refuse`] drains a refused peer into.
+const REFUSE_DRAIN_BUF: usize = 8 * 1024;
+
+/// Answer the refused connection `stream` with the SMTP error `reply`
+/// and close it. The whole exchange is capped at 2 s: the write is capped so a client that never reads cannot stall; afterwards
+/// the socket is drained briefly so the client can read the reply before
+/// close — dropping a socket with unread inbound data makes Linux send
+/// RST, which discards the client's pending receive buffer (it would
+/// never see the 421). Failures are ignored — the connection is being
+/// dropped anyway. Runs only in spawned tasks (see [`spawn_refusal`]).
+/// The drain discards into a fixed [`REFUSE_DRAIN_BUF`] buffer, so a
+/// refusal's memory is O(1) however much the peer sends.
+pub(crate) async fn refuse(stream: TcpStream, reply: &smtp::Reply) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = stream;
+        if tokio::io::AsyncWriteExt::write_all(&mut stream, &reply.to_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+        // Read until EOF (or the cap) so no inbound data triggers RST.
+        // The bytes are discarded into one fixed buffer: this path runs
+        // when the server is at capacity, so buffering what a flooding
+        // peer sends would turn a refusal into an unbounded allocation.
+        let mut sink = [0u8; REFUSE_DRAIN_BUF];
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            use tokio::io::AsyncReadExt as _;
+            while let Ok(n) = stream.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::{TcpListener, TcpStream as TestTcpStream};
 
     fn limiter(max_per_ip: u32, max_per_window: u32, window: Duration) -> Arc<ConnectionLimiter> {
         Arc::new(ConnectionLimiter::new(max_per_ip, max_per_window, window))
@@ -434,7 +506,96 @@ mod tests {
     #[test]
     fn refusal_replies_are_421() {
         for reason in [LimitReason::TooManyConcurrent, LimitReason::RateLimited] {
-            assert!(reason.reply().starts_with(b"421 4.7.0"));
+            let reply = reason.reply();
+            assert_eq!(reply.code(), 421, "{reason:?}");
+            assert_eq!(reply.enhanced(), Some("4.7.0"), "{reason:?}");
         }
+    }
+
+    /// AUDIT_20261126B F1 (High). A refused connection is answered by
+    /// [`refuse`], whose courtesy drain does `read_to_end` — it buffers
+    /// every byte the peer sends until its 500 ms window ends. That path
+    /// runs exactly when the server is at capacity, from a pool of 32
+    /// concurrent tasks: one probe measured a single refused connection
+    /// pushing ~1 GB of loopback flood into the process's heap before the
+    /// timeout fires, and 32 of them can run at once. An attacker with a
+    /// modest bandwidth budget therefore turns a *refusal* (the cheapest
+    /// possible server action) into an unbounded memory allocation — an
+    /// OOM kill of the whole MX under load, losing every in-progress
+    /// session and (under systemd `Restart=always`) cycling the service.
+    /// The drain exists only so the client can read the 421 before close;
+    /// it must discard what it reads, never accumulate it. Property pinned
+    /// here: answering one flooded refused connection grows the process's
+    /// resident memory by at most a few MiB.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn refused_connections_do_not_buffer_the_peer_flood() {
+        use tokio::io::AsyncWriteExt as _;
+
+        /// This process's resident set, in bytes (/proc/self/statm field 2,
+        /// which counts pages).
+        fn resident_bytes() -> u64 {
+            // SAFETY: sysconf has no preconditions; _SC_PAGESIZE is always valid.
+            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                * page
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refused = tokio::spawn(async move {
+            let (stream, _peer) = listener.accept().await.unwrap();
+            refuse(stream, &SERVER_BUSY).await;
+        });
+
+        let mut client = TestTcpStream::connect(addr).await.unwrap();
+
+        // Sample RSS while the refusal runs; peak minus the starting value
+        // is what the drain retained.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let sampler = std::thread::spawn(move || {
+            let base = resident_bytes();
+            let mut peak = base;
+            while stop_rx.try_recv().is_err() {
+                peak = peak.max(resident_bytes());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            peak - base
+        });
+
+        // Flood for longer than the 500 ms the refusal spends reading.
+        let chunk = vec![b'x'; 1 << 20];
+        let mut sent = 0u64;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(900) {
+            if client.write_all(&chunk).await.is_err() {
+                break; // the refusal closed early: the drain was bounded
+            }
+            sent += chunk.len() as u64;
+        }
+        // Hold the connection open past the drain window, then leave.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(client);
+        let _ = refused.await;
+        let _ = stop_tx.send(());
+        let growth = sampler.join().unwrap();
+
+        // With the flood unbounded (today), even a fraction of a second on
+        // loopback is hundreds of MB. The bound must be small no matter how
+        // much the peer managed to push.
+        assert!(
+            growth < 16 << 20,
+            "answering one refused connection grew this process by {} MB while \
+             the peer pushed {} MB: the refusal must discard the flood, not \
+             buffer it",
+            growth >> 20,
+            sent >> 20,
+        );
     }
 }

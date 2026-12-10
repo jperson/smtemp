@@ -1,10 +1,11 @@
 //! [`FileAuthority`]: the file-backed authority (the console's first API
 //! contract).
 //!
-//! [`FileAuthority`] loads a JSON document and hot-reloads it when the
-//! file's mtime or size changes; the console (or any operator) publishes
-//! policy by rewriting this file. A rewrite that fails to load is logged
-//! and the last good policy keeps serving. The schema is deliberately small and strict
+//! [`FileAuthority`] loads a JSON document at startup and again on
+//! [`FileAuthority::reload`] (`SIGHUP` in `mailserv`); the console (or any
+//! operator) publishes policy by rewriting this file and signalling the
+//! server. A rewrite that fails to load is refused and the last good
+//! policy keeps serving. The schema is deliberately small and strict
 //! (unknown fields are rejected — extend it by bumping `version`):
 //!
 //! ```json
@@ -45,13 +46,13 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 use super::{
     AuthorityUnavailable, PolicyMode, Recipient, RecipientResolver, RefusalReason, Resolution,
+    ResolveFuture,
 };
 use crate::address::split_address;
+use crate::reload::Reloadable;
 
 /// Internal record for one mailbox.
 #[derive(Debug, Clone)]
@@ -459,36 +460,18 @@ impl AuthorityFile {
 }
 
 /// Authority backed by a JSON file: the console's first publishing
-/// format. The file must load at startup, and is hot-reloaded whenever
-/// its mtime or size changes. A reload that fails at runtime (unreadable
-/// or invalid file) is logged at `error` and the last good policy keeps
-/// serving until the next change loads.
+/// format. The file must load at startup, and is re-read by
+/// [`FileAuthority::reload`]. A reload that fails (an unreadable or
+/// invalid file) changes nothing: the last good policy keeps serving.
+///
+/// Lookups are in memory; only [`open`](FileAuthority::open) and
+/// [`reload`](FileAuthority::reload) touch the file.
 #[derive(Debug)]
 pub struct FileAuthority {
     /// The authority document.
     path: PathBuf,
-    /// The snapshot currently served.
-    state: RwLock<Arc<Loaded>>,
-}
-
-/// The loaded snapshot plus the change token it was loaded from: mtime
-/// and file size, because mtime alone misses a second publish within one
-/// mtime tick.
-#[derive(Debug)]
-struct Loaded {
-    /// The file's change token when last loaded (or last attempted).
-    stamp: Option<(SystemTime, u64)>,
     /// The policy being served.
-    data: AuthorityData,
-}
-
-/// Returns the (mtime, size) change token of the file at `path`, or
-/// `None` when it cannot be stat'ed.
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    std::fs::metadata(path).ok().and_then(|m| {
-        let mtime = m.modified().ok()?;
-        Some((mtime, m.len()))
-    })
+    data: Reloadable<AuthorityData>,
 }
 
 impl FileAuthority {
@@ -503,16 +486,37 @@ impl FileAuthority {
     /// rather than guess at recipient policy.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let stamp = file_stamp(&path);
         let data = Self::load(&path)?;
         Ok(FileAuthority {
             path,
-            state: RwLock::new(Arc::new(Loaded { stamp, data })),
+            data: Reloadable::new(data),
         })
     }
 
-    /// Read and validate the file at `path`. Used at startup and on every
-    /// change-token change.
+    /// Returns the path of the authority file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Re-read the authority file and serve it from now on. Blocking
+    /// (file I/O); call it from the blocking pool.
+    ///
+    /// A broken publish (a non-atomic write, a typo'd policy) is refused
+    /// and the current policy keeps serving, so it never turns every RCPT
+    /// into a `451`; but the policy is then stale (an expiry or a domain
+    /// removal in the refused file is NOT in effect), so the caller must
+    /// log the error loudly.
+    ///
+    /// # Errors
+    ///
+    /// As [`FileAuthority::open`]; the current policy is kept.
+    pub fn reload(&self) -> Result<()> {
+        let data = Self::load(&self.path)?;
+        self.data.replace(data);
+        Ok(())
+    }
+
+    /// Read and validate the file at `path`.
     ///
     /// # Errors
     ///
@@ -525,59 +529,6 @@ impl FileAuthority {
             .with_context(|| format!("invalid authority file {}", path.display()))?;
         file.into_data()
     }
-
-    /// Returns the current snapshot, reloading first if the file's change
-    /// token differs from the snapshot's.
-    ///
-    /// A failed reload (a non-atomic publish, a typo'd policy) keeps
-    /// serving the **last good snapshot**, so a broken publish never turns
-    /// every RCPT into a `451`. The last attempted change token is
-    /// memoized, so a persistently bad file is read once per change, not
-    /// once per lookup. This never returns `Err` today; the signature
-    /// matches [`RecipientResolver::resolve`].
-    ///
-    /// # Panics
-    ///
-    /// If the snapshot lock is poisoned.
-    fn current(&self) -> Result<Arc<Loaded>, AuthorityUnavailable> {
-        let stamp = file_stamp(&self.path);
-        {
-            let snapshot = crate::locks::read(&self.state);
-            if snapshot.stamp == stamp {
-                return Ok(Arc::clone(&snapshot));
-            }
-        }
-        let mut snapshot = crate::locks::write(&self.state);
-        // Re-check: another thread may have reloaded while we waited.
-        if snapshot.stamp == stamp {
-            return Ok(Arc::clone(&snapshot));
-        }
-        match Self::load(&self.path) {
-            Ok(data) => {
-                tracing::info!(file = %self.path.display(), "recipient authority reloaded");
-                *snapshot = Arc::new(Loaded { stamp, data });
-            }
-            Err(e) => {
-                // Serve the last good snapshot under this change token, so
-                // the broken file is not re-parsed (or re-logged) per
-                // lookup; the next change gets a fresh attempt. Logged
-                // loudly: recipient policy is now stale (e.g. an expiry or
-                // a domain removal in the rejected publish is NOT in
-                // effect) and operators must know.
-                tracing::error!(
-                    file = %self.path.display(),
-                    error = %format!("{e:#}"),
-                    "authority reload failed; serving the last good policy (stale)"
-                );
-                let last_good = Arc::clone(&snapshot);
-                *snapshot = Arc::new(Loaded {
-                    stamp,
-                    data: last_good.data.clone(),
-                });
-            }
-        }
-        Ok(Arc::clone(&snapshot))
-    }
 }
 
 impl RecipientResolver for FileAuthority {
@@ -585,8 +536,8 @@ impl RecipientResolver for FileAuthority {
         "file"
     }
 
-    fn resolve(&self, address: &str) -> Result<Resolution, AuthorityUnavailable> {
-        self.current()?.data.resolve(address)
+    fn resolve<'a>(&'a self, address: &'a str) -> ResolveFuture<'a> {
+        Box::pin(std::future::ready(self.data.current().resolve(address)))
     }
 }
 
@@ -617,8 +568,8 @@ mod tests {
 
     /// Unknown domains are NotHosted; hosted domains resolve their
     /// mailboxes with user and key attached.
-    #[test]
-    fn resolve_routes_by_domain_and_mailbox() {
+    #[tokio::test]
+    async fn resolve_routes_by_domain_and_mailbox() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
         std::fs::write(&path, DOC).unwrap();
@@ -626,13 +577,13 @@ mod tests {
 
         // Unknown domain.
         assert_eq!(
-            authority.resolve("x@foreign.example").unwrap(),
+            authority.resolve("x@foreign.example").await.unwrap(),
             Resolution::NotHosted
         );
 
         // Known mailbox: user, key, and generation ride the result.
         assert_eq!(
-            authority.resolve("alice@example.org").unwrap(),
+            authority.resolve("alice@example.org").await.unwrap(),
             Resolution::Accept(Recipient {
                 user: Some("alice".into()),
                 mailbox: "alice@example.org".into(),
@@ -645,7 +596,7 @@ mod tests {
 
         // Unknown mailbox on a reject domain.
         assert_eq!(
-            authority.resolve("nobody@example.org").unwrap(),
+            authority.resolve("nobody@example.org").await.unwrap(),
             Resolution::Refuse {
                 mode: PolicyMode::Reject,
                 reason: RefusalReason::NoSuchMailbox,
@@ -654,7 +605,7 @@ mod tests {
 
         // Addresses are matched case-insensitively.
         assert!(matches!(
-            authority.resolve("ALICE@Example.ORG").unwrap(),
+            authority.resolve("ALICE@Example.ORG").await.unwrap(),
             Resolution::Accept(_)
         ));
     }
@@ -664,8 +615,8 @@ mod tests {
     /// doubles as the user), routes known live addresses to themselves,
     /// and refuses known-but-expired addresses: an admin who expired an
     /// address gets the refusal signal, not silent catch-all routing.
-    #[test]
-    fn catch_all_routes_unknown_and_refuses_expired() {
+    #[tokio::test]
+    async fn catch_all_routes_unknown_and_refuses_expired() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
         std::fs::write(&path, DOC).unwrap();
@@ -675,7 +626,10 @@ mod tests {
         // not itself a mailbox here, so the user falls back to the
         // address).
         assert_eq!(
-            authority.resolve("anything@catch.example.org").unwrap(),
+            authority
+                .resolve("anything@catch.example.org")
+                .await
+                .unwrap(),
             Resolution::Accept(Recipient {
                 user: Some("admin@example.org".into()),
                 mailbox: "admin@example.org".into(),
@@ -707,7 +661,7 @@ mod tests {
 
         // Known-but-expired: refused, never silently caught.
         assert_eq!(
-            authority.resolve("gone@catch.example.org").unwrap(),
+            authority.resolve("gone@catch.example.org").await.unwrap(),
             Resolution::Refuse {
                 mode: PolicyMode::CatchAll,
                 reason: RefusalReason::Expired,
@@ -715,7 +669,7 @@ mod tests {
         );
         // Known and live: routes to itself, not to the inbox.
         assert_eq!(
-            authority.resolve("live@catch.example.org").unwrap(),
+            authority.resolve("live@catch.example.org").await.unwrap(),
             Resolution::Accept(Recipient {
                 user: Some("carol".into()),
                 mailbox: "live@catch.example.org".into(),
@@ -727,7 +681,10 @@ mod tests {
         );
         // Unknown: the inbox, adopting its owner and key.
         assert_eq!(
-            authority.resolve("whoever@catch.example.org").unwrap(),
+            authority
+                .resolve("whoever@catch.example.org")
+                .await
+                .unwrap(),
             Resolution::Accept(Recipient {
                 user: Some("owner".into()),
                 mailbox: "inbox@catch.example.org".into(),
@@ -741,8 +698,8 @@ mod tests {
 
     /// Grace mode: an expired address keeps accepting for grace-days
     /// past expiry, then refuses; unknown addresses never accept.
-    #[test]
-    fn grace_accepts_within_window_then_refuses() {
+    #[tokio::test]
+    async fn grace_accepts_within_window_then_refuses() {
         let now = Timestamp::now().as_second();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
@@ -768,18 +725,18 @@ mod tests {
         let authority = FileAuthority::open(&path).unwrap();
 
         assert!(matches!(
-            authority.resolve("recent@example.org").unwrap(),
+            authority.resolve("recent@example.org").await.unwrap(),
             Resolution::Accept(_)
         ));
         assert_eq!(
-            authority.resolve("stale@example.org").unwrap(),
+            authority.resolve("stale@example.org").await.unwrap(),
             Resolution::Refuse {
                 mode: PolicyMode::Grace,
                 reason: RefusalReason::Expired,
             }
         );
         assert_eq!(
-            authority.resolve("never@example.org").unwrap(),
+            authority.resolve("never@example.org").await.unwrap(),
             Resolution::Refuse {
                 mode: PolicyMode::Grace,
                 reason: RefusalReason::NoSuchMailbox,
@@ -789,70 +746,60 @@ mod tests {
         // Permanent mailboxes (`expires: null`) and not-yet-expired ones
         // always accept on a grace domain.
         assert!(matches!(
-            authority.resolve("permanent@example.org").unwrap(),
+            authority.resolve("permanent@example.org").await.unwrap(),
             Resolution::Accept(_)
         ));
         assert!(matches!(
-            authority.resolve("future@example.org").unwrap(),
+            authority.resolve("future@example.org").await.unwrap(),
             Resolution::Accept(_)
         ));
     }
 
-    /// Editing the file changes answers without a restart (hot reload);
-    /// a malformed rewrite keeps serving the last good policy until the
-    /// next good publish.
-    #[test]
-    fn hot_reload_picks_up_edits() {
+    /// An edit to the file applies at the next reload, without a
+    /// restart (and not before); a malformed rewrite is refused and the
+    /// current policy keeps serving until the next good publish.
+    #[tokio::test]
+    async fn reload_applies_edits_and_refuses_broken_ones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
         std::fs::write(&path, DOC).unwrap();
         let authority = FileAuthority::open(&path).unwrap();
-        assert!(matches!(
-            authority.resolve("alice@example.org").unwrap(),
-            Resolution::Accept(_)
-        ));
+        let alice = async || authority.resolve("alice@example.org").await.unwrap();
+        assert!(matches!(alice().await, Resolution::Accept(_)));
+        let gone = Resolution::Refuse {
+            mode: PolicyMode::Reject,
+            reason: RefusalReason::NoSuchMailbox,
+        };
 
-        // Give the mtime room to differ.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // An edit applies at the reload, not before.
         std::fs::write(
             &path,
             r#"{ "version": 1, "domains": { "example.org": { "mode": "reject" } }, "mailboxes": {} }"#,
         )
         .unwrap();
-        assert_eq!(
-            authority.resolve("alice@example.org").unwrap(),
-            Resolution::Refuse {
-                mode: PolicyMode::Reject,
-                reason: RefusalReason::NoSuchMailbox,
-            }
-        );
+        assert!(matches!(alice().await, Resolution::Accept(_)));
+        authority.reload().unwrap();
+        assert_eq!(alice().await, gone);
 
         // A malformed rewrite (a non-atomic publish) must NOT turn every
-        // RCPT into a `451`: the last good snapshot keeps serving.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // RCPT into a `451`: the reload fails and the current policy
+        // keeps serving.
         std::fs::write(&path, "not json at all").unwrap();
-        assert_eq!(
-            authority.resolve("alice@example.org").unwrap(),
-            Resolution::Refuse {
-                mode: PolicyMode::Reject,
-                reason: RefusalReason::NoSuchMailbox,
-            }
-        );
+        let err = format!("{:#}", authority.reload().unwrap_err());
+        assert!(err.contains("invalid authority file"), "{err}");
+        assert_eq!(alice().await, gone);
 
         // The next good publish applies.
-        std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&path, DOC).unwrap();
-        assert!(matches!(
-            authority.resolve("alice@example.org").unwrap(),
-            Resolution::Accept(_)
-        ));
+        authority.reload().unwrap();
+        assert!(matches!(alice().await, Resolution::Accept(_)));
     }
 
     /// `max-message-bytes`: carried on every accepted recipient of the
     /// domain (including catch-all routing), absent elsewhere, and a value
     /// under 1 KiB (almost certainly a unit mistake) is a load error.
-    #[test]
-    fn domain_size_limits() {
+    #[tokio::test]
+    async fn domain_size_limits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
         std::fs::write(
@@ -872,13 +819,13 @@ mod tests {
         )
         .unwrap();
         let authority = FileAuthority::open(&path).unwrap();
-        let limit = |addr: &str| match authority.resolve(addr).unwrap() {
+        let limit = async |addr: &str| match authority.resolve(addr).await.unwrap() {
             Resolution::Accept(r) => r.max_message_bytes,
             other => panic!("{addr}: {other:?}"),
         };
-        assert_eq!(limit("A@Small.Example"), Some(5_000_000));
-        assert_eq!(limit("anyone@catch.example"), Some(2048));
-        assert_eq!(limit("b@plain.example"), None);
+        assert_eq!(limit("A@Small.Example").await, Some(5_000_000));
+        assert_eq!(limit("anyone@catch.example").await, Some(2048));
+        assert_eq!(limit("b@plain.example").await, None);
 
         std::fs::write(
             &path,
@@ -896,8 +843,8 @@ mod tests {
     /// which beats nothing (`None`: the server default applies); 0 is
     /// carried as "no quota"; under catch-all the inbox's quota applies to
     /// every routed address; a non-zero value under 1 KiB is a load error.
-    #[test]
-    fn mailbox_quotas() {
+    #[tokio::test]
+    async fn mailbox_quotas() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.json");
         std::fs::write(
@@ -920,19 +867,31 @@ mod tests {
         )
         .unwrap();
         let authority = FileAuthority::open(&path).unwrap();
-        let quota = |addr: &str| match authority.resolve(addr).unwrap() {
+        let quota = async |addr: &str| match authority.resolve(addr).await.unwrap() {
             Resolution::Accept(r) => r.quota_bytes,
             other => panic!("{addr}: {other:?}"),
         };
-        assert_eq!(quota("Big@Tenant.Example"), Some(9_000_000), "mailbox wins");
         assert_eq!(
-            quota("std@tenant.example"),
+            quota("Big@Tenant.Example").await,
+            Some(9_000_000),
+            "mailbox wins"
+        );
+        assert_eq!(
+            quota("std@tenant.example").await,
             Some(2_000_000),
             "domain default"
         );
-        assert_eq!(quota("open@tenant.example"), Some(0), "explicitly none");
-        assert_eq!(quota("whoever@catch.example"), Some(50_000), "the inbox's");
-        assert_eq!(quota("b@plain.example"), None, "server default");
+        assert_eq!(
+            quota("open@tenant.example").await,
+            Some(0),
+            "explicitly none"
+        );
+        assert_eq!(
+            quota("whoever@catch.example").await,
+            Some(50_000),
+            "the inbox's"
+        );
+        assert_eq!(quota("b@plain.example").await, None, "server default");
 
         for bad in [
             r#"{ "version": 1, "domains": { "x.example": { "mode": "reject", "quota-bytes": 10 } }, "mailboxes": {} }"#,

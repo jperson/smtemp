@@ -50,18 +50,18 @@ impl UserSession {
         self.auth_exchange = None;
         // The MX never takes credentials: AUTH is a submission feature.
         if !self.mode.is_submission() {
-            return smtp::Control::reject(AUTH_NOT_SUPPORTED);
+            return smtp::Control::refuse(AUTH_NOT_SUPPORTED);
         }
         // RFC 8310 Section 2: credentials must not traverse an unencrypted
         // channel; only offer/accept AUTH on an established TLS session.
         if !self.tls_active {
-            return smtp::Control::reject(AUTH_NEEDS_TLS);
+            return smtp::Control::refuse(AUTH_NEEDS_TLS);
         }
         if self.authenticated.is_some() {
-            return smtp::Control::reject(ALREADY_AUTHENTICATED);
+            return smtp::Control::refuse(ALREADY_AUTHENTICATED);
         }
         let Some(users) = self.cfg.auth.clone() else {
-            return smtp::Control::reject(AUTH_NOT_SUPPORTED);
+            return smtp::Control::refuse(AUTH_NOT_SUPPORTED);
         };
 
         // RFC 4954 §4: SASL mechanism names are case-insensitive.
@@ -75,7 +75,7 @@ impl UserSession {
                 .and_then(smtp::decode_plain)
             {
                 Some((user, pass)) => self.verify_credentials(&users, &user, &pass).await,
-                None => smtp::Control::reject(INVALID_BASE64),
+                None => smtp::Control::refuse(INVALID_BASE64),
             },
             ("LOGIN", None) => {
                 self.auth_exchange = Some(AuthExchange::LoginUser);
@@ -87,9 +87,9 @@ impl UserSession {
                     self.auth_exchange = Some(AuthExchange::LoginPassword(user));
                     smtp::Control::challenge(PASSWORD_PROMPT)
                 }
-                None => smtp::Control::reject(INVALID_BASE64),
+                None => smtp::Control::refuse(INVALID_BASE64),
             },
-            _ => smtp::Control::reject(UNKNOWN_MECHANISM),
+            _ => smtp::Control::refuse(UNKNOWN_MECHANISM),
         }
     }
 
@@ -103,15 +103,15 @@ impl UserSession {
     pub(super) async fn continue_auth(&mut self, line: &[u8]) -> smtp::Control {
         let exchange = self.auth_exchange.take();
         let Some(data) = smtp::decode_b64(line) else {
-            return smtp::Control::reject(INVALID_BASE64);
+            return smtp::Control::refuse(INVALID_BASE64);
         };
         let Some(users) = self.cfg.auth.clone() else {
-            return smtp::Control::reject(AUTH_NOT_SUPPORTED);
+            return smtp::Control::refuse(AUTH_NOT_SUPPORTED);
         };
         match exchange {
             Some(AuthExchange::Plain) => match smtp::decode_plain(&data) {
                 Some((user, pass)) => self.verify_credentials(&users, &user, &pass).await,
-                None => smtp::Control::reject(INVALID_PLAIN),
+                None => smtp::Control::refuse(INVALID_PLAIN),
             },
             Some(AuthExchange::LoginUser) => {
                 let user = String::from_utf8_lossy(&data).into_owned();
@@ -122,7 +122,7 @@ impl UserSession {
                 let pass = String::from_utf8_lossy(&data);
                 self.verify_credentials(&users, &user, &pass).await
             }
-            None => smtp::Control::reject(NO_AUTH_IN_PROGRESS),
+            None => smtp::Control::refuse(NO_AUTH_IN_PROGRESS),
         }
     }
 
@@ -143,7 +143,7 @@ impl UserSession {
         pass: &str,
     ) -> smtp::Control {
         if self.auth_failures >= auth::MAX_FAILURES_PER_SESSION {
-            return smtp::Control::tempfail(AUTH_TOO_MANY_FAILURES);
+            return smtp::Control::refuse(AUTH_TOO_MANY_FAILURES);
         }
         // Never log the password.
         match auth.check(self.peer.ip(), user, pass).await {
@@ -155,17 +155,17 @@ impl UserSession {
             auth::AuthCheck::Rejected => {
                 self.auth_failures += 1;
                 info!(user = %user, failures = self.auth_failures, "authentication failed");
-                smtp::Control::reject(AUTH_FAILED)
+                smtp::Control::refuse(AUTH_FAILED)
             }
             auth::AuthCheck::Blocked => {
                 warn!(user = %user, "authentication refused: too many failures from this address");
-                smtp::Control::tempfail(AUTH_TOO_MANY_FAILURES)
+                smtp::Control::refuse(AUTH_TOO_MANY_FAILURES)
             }
             auth::AuthCheck::Busy => {
                 // No slot freed in time; nothing was checked, so this
                 // counts against neither the session nor the IP budget.
                 warn!(user = %user, "authentication refused: check slots busy");
-                smtp::Control::tempfail(AUTH_BUSY)
+                smtp::Control::refuse(AUTH_BUSY)
             }
         }
     }

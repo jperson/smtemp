@@ -2,8 +2,7 @@
 //! and policy application.
 //!
 //! The evaluation is pure and offline-testable; the policy-record fetch
-//! is generic over [`spf::SpfResolver`], reusing the SPF crate's resolver
-//! abstraction (and its fixture mocks).
+//! is generic over [`dns::Resolver`], so tests run on fixtures.
 //!
 //! Relaxed alignment compares organizational domains from a vendored
 //! Public Suffix List snapshot ([`psl`]). Policy discovery walks the From
@@ -16,7 +15,7 @@ pub mod psl;
 
 use domain::normalize_domain;
 
-use spf::{Lookup, SpfResolver};
+use dns::{Lookup, Resolver};
 use thiserror::Error;
 
 /// Errors from DMARC record fetching and parsing.
@@ -397,7 +396,7 @@ pub fn policy_candidates(from_domain: &str) -> Vec<String> {
 /// [`DmarcError::MultipleRecords`] ends discovery (RFC 7489 §6.6.3: DMARC
 /// is then not applied). [`DmarcError::InvalidDomain`] when `from_domain`
 /// isn't a hostname.
-pub async fn fetch_policy<R: SpfResolver + Sync>(
+pub async fn fetch_policy<R: Resolver>(
     resolver: &R,
     from_domain: &str,
 ) -> Result<Option<FoundPolicy>, DmarcError> {
@@ -421,7 +420,7 @@ pub async fn fetch_policy<R: SpfResolver + Sync>(
 ///
 /// [`DmarcError::Temp`] when the lookup fails,
 /// [`DmarcError::MultipleRecords`] when more than one record parses.
-async fn fetch_one<R: SpfResolver + Sync>(
+async fn fetch_one<R: Resolver>(
     resolver: &R,
     name: &str,
 ) -> Result<Option<DmarcRecord>, DmarcError> {
@@ -650,7 +649,7 @@ mod tests {
         queried: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    impl SpfResolver for MockResolver {
+    impl Resolver for MockResolver {
         async fn txt(&self, domain: &str) -> Lookup<String> {
             self.queried.lock().unwrap().push(domain.to_string());
             if self.fail.contains(domain) {
@@ -662,6 +661,9 @@ mod tests {
             }
         }
         async fn a(&self, _domain: &str) -> Lookup<std::net::Ipv4Addr> {
+            Lookup::Absent
+        }
+        async fn aaaa(&self, _domain: &str) -> Lookup<std::net::Ipv6Addr> {
             Lookup::Absent
         }
         async fn mx(&self, _domain: &str) -> Lookup<(u16, String)> {
@@ -724,7 +726,7 @@ mod discovery_tests {
         queried: Arc<Mutex<Vec<String>>>,
     }
 
-    impl SpfResolver for Dns {
+    impl Resolver for Dns {
         async fn txt(&self, domain: &str) -> Lookup<String> {
             self.queried.lock().unwrap().push(domain.to_string());
             if self.fail.contains(domain) {
@@ -736,6 +738,9 @@ mod discovery_tests {
             }
         }
         async fn a(&self, _: &str) -> Lookup<std::net::Ipv4Addr> {
+            Lookup::Absent
+        }
+        async fn aaaa(&self, _: &str) -> Lookup<std::net::Ipv6Addr> {
             Lookup::Absent
         }
         async fn mx(&self, _: &str) -> Lookup<(u16, String)> {

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use tokio::time::{Instant, timeout_at};
 use tracing::{error, info, warn};
 
-use smtp::SmtpSession;
 use spf::SpfResult;
 
 use super::replies::{
@@ -52,11 +51,11 @@ impl UserSession {
     /// trouble and a failed spool write); `503` without a transaction.
     pub(super) async fn end_of_data(&mut self) -> smtp::Control {
         let Some(txn) = self.end_transaction() else {
-            return smtp::Control::reject(NO_RECIPIENTS);
+            return smtp::Control::refuse(NO_RECIPIENTS);
         };
         self.message_count += 1;
         match self.check_and_spool(txn).await {
-            Ok(()) => smtp::Control::accept(UserSession::OK),
+            Ok(()) => smtp::Control::accept(smtp::reply::OK),
             Err(refusal) => refusal,
         }
     }
@@ -96,7 +95,7 @@ impl UserSession {
         // instead would fail DMARC and permanently reject legitimate mail.
         let Ok(dns_permit) = self.cfg.dns_limit.acquire(self.peer.ip()).await else {
             log_dns_busy("end_of_data");
-            return Err(smtp::Control::tempfail(DNS_BUSY));
+            return Err(smtp::Control::refuse(DNS_BUSY));
         };
         // One deadline covers all of this message's DNS work: the DKIM key
         // lookups and the DMARC policy fetch.
@@ -113,7 +112,7 @@ impl UserSession {
         // The disk may have filled since MAIL FROM; spooling now could
         // take the space that delivering accepted mail needs.
         if self.storage_is_low() {
-            return Err(smtp::Control::tempfail(INSUFFICIENT_STORAGE));
+            return Err(smtp::Control::refuse(INSUFFICIENT_STORAGE));
         }
         let meta = spool::SpoolMeta {
             // Assigned now, because the Received: header names it.
@@ -158,7 +157,7 @@ impl UserSession {
         raw: Vec<u8>,
         dns_deadline: Instant,
     ) -> Result<(Vec<u8>, Vec<DkimSummary>), Refusal> {
-        let keys = match timeout_at(dns_deadline, dkim::fetch_keys(&raw, &self.cfg.dns)).await {
+        let keys = match timeout_at(dns_deadline, dkim::fetch_keys(&raw, &*self.cfg.dns)).await {
             Ok(keys) => keys,
             Err(_) => return Err(self.eod_dns_timed_out("dkim")),
         };
@@ -177,7 +176,7 @@ impl UserSession {
         .await;
         let Ok((raw, summaries)) = verified else {
             error!("DKIM verification task panicked; refusing with a temporary error");
-            return Err(smtp::Control::tempfail(DKIM_CHECK_FAILED));
+            return Err(smtp::Control::refuse(DKIM_CHECK_FAILED));
         };
         for summary in &summaries {
             info!(
@@ -220,7 +219,7 @@ impl UserSession {
                     problem = ?problem,
                     "message has no unambiguous From header; rejecting (RFC 7489 Section 6.6.1)"
                 );
-                return Err(smtp::Control::reject(FROM_MISSING));
+                return Err(smtp::Control::refuse(FROM_MISSING));
             }
         };
         // The From authors, on the same tolerant raw scan DMARC uses, so
@@ -275,7 +274,7 @@ impl UserSession {
                 from_authors = ?authors,
                 "authenticated message refused: From author not granted to this user"
             );
-            return Err(smtp::Control::reject(FROM_NOT_OWNED));
+            return Err(smtp::Control::refuse(FROM_NOT_OWNED));
         }
         let senders = sender_identities(raw);
         if !self.all_granted(user, senders.as_deref()) {
@@ -284,7 +283,7 @@ impl UserSession {
                 sender_identities = ?senders,
                 "authenticated message refused: Sender/Resent-* identity not granted to this user"
             );
-            return Err(smtp::Control::reject(FROM_NOT_OWNED));
+            return Err(smtp::Control::refuse(FROM_NOT_OWNED));
         }
         Ok(())
     }
@@ -329,32 +328,35 @@ impl UserSession {
         dkim: &[DkimSummary],
         dns_deadline: Instant,
     ) -> Result<Option<DmarcSummary>, Refusal> {
-        let resolver = spf::DotResolver::shared(self.cfg.dns.clone());
-        let found =
-            match timeout_at(dns_deadline, dmarc::fetch_policy(&resolver, from_domain)).await {
-                Err(_) => return Err(self.eod_dns_timed_out("dmarc")),
-                Ok(Ok(found)) => found,
-                // RFC 7489 §6.6.3: several records at one name means DMARC
-                // is not applied. The domain owner's misconfiguration, so
-                // loud, but not a reason to defer.
-                Ok(Err(dmarc::DmarcError::MultipleRecords)) => {
-                    warn!(from_domain = %from_domain, "multiple DMARC records; DMARC not applied");
-                    None
-                }
-                // A failed lookup (SERVFAIL, query timeout) must not count
-                // as "no policy": a spoof of a p=reject domain would be
-                // delivered whenever its policy couldn't be fetched, which
-                // an attacker can provoke by loading the shared resolver.
-                // Fail closed: defer, the sender retries.
-                Ok(Err(e)) => {
-                    warn!(
-                        from_domain = %from_domain,
-                        error = %e,
-                        "dmarc policy lookup failed; temporary failure"
-                    );
-                    return Err(smtp::Control::tempfail(DMARC_TEMPFAIL));
-                }
-            };
+        let found = match timeout_at(
+            dns_deadline,
+            dmarc::fetch_policy(&*self.cfg.dns, from_domain),
+        )
+        .await
+        {
+            Err(_) => return Err(self.eod_dns_timed_out("dmarc")),
+            Ok(Ok(found)) => found,
+            // RFC 7489 §6.6.3: several records at one name means DMARC
+            // is not applied. The domain owner's misconfiguration, so
+            // loud, but not a reason to defer.
+            Ok(Err(dmarc::DmarcError::MultipleRecords)) => {
+                warn!(from_domain = %from_domain, "multiple DMARC records; DMARC not applied");
+                None
+            }
+            // A failed lookup (SERVFAIL, query timeout) must not count
+            // as "no policy": a spoof of a p=reject domain would be
+            // delivered whenever its policy couldn't be fetched, which
+            // an attacker can provoke by loading the shared resolver.
+            // Fail closed: defer, the sender retries.
+            Ok(Err(e)) => {
+                warn!(
+                    from_domain = %from_domain,
+                    error = %e,
+                    "dmarc policy lookup failed; temporary failure"
+                );
+                return Err(smtp::Control::refuse(DMARC_TEMPFAIL));
+            }
+        };
         let Some(found) = found else {
             return Ok(None);
         };
@@ -420,10 +422,10 @@ impl UserSession {
                     from_domain = %from_domain,
                     "dmarc would reject, but a DKIM key lookup failed temporarily; deferring"
                 );
-                return Err(smtp::Control::tempfail(DMARC_TEMPFAIL));
+                return Err(smtp::Control::refuse(DMARC_TEMPFAIL));
             }
             // Rejected mail is not spooled.
-            return Err(smtp::Control::reject(DMARC_REJECTED));
+            return Err(smtp::Control::refuse(DMARC_REJECTED));
         }
         Ok(Some(summary))
     }
@@ -465,11 +467,11 @@ impl UserSession {
             }
             Ok(Err(e)) => {
                 error!(error = %e, "spool write failed; refusing with a temporary error");
-                Err(smtp::Control::tempfail(QUEUEING_FAILED))
+                Err(smtp::Control::refuse(QUEUEING_FAILED))
             }
             Err(e) => {
                 error!(error = %e, "spool task panicked; refusing with a temporary error");
-                Err(smtp::Control::tempfail(QUEUEING_FAILED))
+                Err(smtp::Control::refuse(QUEUEING_FAILED))
             }
         }
     }
@@ -510,7 +512,7 @@ impl UserSession {
             limit_ms = u64::try_from(self.cfg.eod_dns_deadline.as_millis()).unwrap_or(u64::MAX),
             "end-of-data DNS checks exceeded their time limit; temporary failure"
         );
-        smtp::Control::tempfail(EOD_DNS_TIMEOUT)
+        smtp::Control::refuse(EOD_DNS_TIMEOUT)
     }
 }
 
@@ -534,14 +536,14 @@ impl UserSession {
 fn check_header_block(raw: &[u8]) -> Result<(), Refusal> {
     if header_has_bare_cr(raw) {
         warn!("message refused: bare CR in the header block");
-        return Err(smtp::Control::reject(BARE_CR_IN_HEADER));
+        return Err(smtp::Control::refuse(BARE_CR_IN_HEADER));
     }
     if too_many_header_fields(raw, MAX_HEADER_FIELDS) {
         warn!(
             max = MAX_HEADER_FIELDS,
             "message refused: too many header fields"
         );
-        return Err(smtp::Control::reject(TOO_MANY_HEADER_FIELDS));
+        return Err(smtp::Control::refuse(TOO_MANY_HEADER_FIELDS));
     }
     Ok(())
 }

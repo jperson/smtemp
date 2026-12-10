@@ -16,7 +16,9 @@
 //!   checks, public so they can be fuzzed (`fuzz/`). They hold no state
 //!   and do no I/O;
 //! - [`verdict`]: the DKIM and DMARC summaries kept with each message;
-//! - [`fsutil`]: file helpers (owned directories, permission checks).
+//! - [`fsutil`]: file helpers (owned directories, permission checks);
+//! - [`reload`]: [`Reloadable`](reload::Reloadable), the snapshot swap
+//!   the stores that reload on `SIGHUP` share.
 
 pub mod address;
 pub mod auth;
@@ -28,6 +30,7 @@ pub mod headers;
 pub mod limit;
 mod locks;
 pub mod quota;
+pub mod reload;
 pub mod session;
 pub mod sink;
 pub mod spool;

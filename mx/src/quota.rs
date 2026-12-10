@@ -7,17 +7,18 @@
 //! Both refusals are temporary (`452`), so the sender's server retries
 //! (for days) and nothing is bounced by us.
 
+use smtp::Reply;
 use std::path::PathBuf;
 
 /// `452` for a recipient whose mailbox is over its quota (RFC 3463
 /// 4.2.2). Per recipient: the transaction's other recipients are
 /// unaffected.
-pub(crate) const MAILBOX_FULL: &[u8] = b"452 4.2.2 Mailbox full, try again later\r\n";
+pub(crate) const MAILBOX_FULL: Reply = Reply::new(452, "4.2.2 Mailbox full, try again later");
 
 /// `452` when the spool or maildir filesystem is below its free-space
 /// floor (RFC 3463 4.3.1).
-pub(crate) const INSUFFICIENT_STORAGE: &[u8] =
-    b"452 4.3.1 Insufficient system storage, try again later\r\n";
+pub(crate) const INSUFFICIENT_STORAGE: Reply =
+    Reply::new(452, "4.3.1 Insufficient system storage, try again later");
 
 /// The storage limits a session enforces.
 #[derive(Debug, Clone, Default)]

@@ -296,17 +296,17 @@ impl DnsClient {
         unreachable!("the second attempt always returns")
     }
 
-    /// Look up `domain` (type `qtype`) and classify the outcome (see
+    /// Look up `domain` (type `record_type`) and classify the outcome (see
     /// [`Lookup::from_query`]): `answer` picks the wanted values out of the
     /// answer records. This is the one place where rcodes and errors
     /// become found / absent / temporary.
     pub async fn lookup<T>(
         &self,
         domain: &str,
-        qtype: u16,
+        record_type: RecordType,
         answer: impl Fn(QType) -> Option<T>,
     ) -> Lookup<T> {
-        Lookup::from_query(self.query(domain, qtype).await, answer)
+        Lookup::from_query(self.query(domain, record_type.code()).await, answer)
     }
 
     /// Claim the least-loaded slot (ties: the lowest index); the returned

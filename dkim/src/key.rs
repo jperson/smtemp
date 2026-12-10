@@ -105,8 +105,7 @@ impl DkimKeyRecord {
 }
 
 /// Fetch the DKIM public key record for signature `sig`: TXT at
-/// `{selector}._domainkey.{domain}`, through `resolver` (the shared
-/// DNS-over-TLS client).
+/// `{selector}._domainkey.{domain}`, through `resolver`.
 ///
 /// Returns the first TXT answer that parses as a key record.
 ///
@@ -117,18 +116,12 @@ impl DkimKeyRecord {
 /// temporary condition, see [`DkimError::is_temporary`].
 /// [`DkimError::NoKeyRecord`] when the name definitely has no key: no
 /// such name, no TXT records, or none that parses.
-pub async fn fetch_public_key(
-    resolver: &DnsClient,
+pub async fn fetch_public_key<R: Resolver>(
+    resolver: &R,
     sig: &DkimSignature<'_>,
 ) -> Result<DkimKeyRecord, DkimError> {
     let name = sig.key_query_name();
-    let txts = match resolver
-        .lookup(&name, 0x10, |r| match r {
-            dns::proto::QType::TXT(txt) => Some(txt),
-            _ => None,
-        })
-        .await
-    {
+    let txts = match resolver.txt(&name).await {
         dns::Lookup::Found(txts) => txts,
         dns::Lookup::Absent => return Err(DkimError::NoKeyRecord(name)),
         dns::Lookup::TempError(reason) => return Err(DkimError::KeyLookupFailed(reason)),
@@ -178,18 +171,42 @@ mod tests {
         assert!(!bad_version.version_ok());
     }
 
-    /// Fetches protonmail's real DKIM key over DNS-over-TLS. Opt-in, because
-    /// it touches the network.
+    /// The key lookup queries `{selector}._domainkey.{domain}` and takes
+    /// the first TXT answer that parses as a key; no name, or no
+    /// parseable answer, is `NoKeyRecord`; a failed lookup is the
+    /// temporary `KeyLookupFailed`.
     #[tokio::test]
-    #[ignore = "hits live DNS (DoT to 1.1.1.1)"]
-    async fn live_fetch_public_key() {
-        let sig = DkimSignature::parse(
-            "v=1; a=rsa-sha256; b=x; bh=x; d=protonmail.com; s=protonmail3; h=From",
-        )
-        .unwrap();
-        let resolver = DnsClient::new("1.1.1.1".parse().unwrap());
+    async fn fetch_public_key_outcomes() {
+        let sig =
+            DkimSignature::parse("v=1; a=rsa-sha256; b=x; bh=x; d=example.org; s=sel; h=From")
+                .unwrap();
+        let mut resolver = crate::fixtures::TxtFixture::default();
+        resolver.txt.insert(
+            "sel._domainkey.example.org".into(),
+            vec!["unrelated".into(), " v=DKIM1; k=rsa; p=MIIBIjAN ".into()],
+        );
         let key = fetch_public_key(&resolver, &sig).await.unwrap();
         assert_eq!(key.key_type, "rsa");
-        assert!(key.public_key.len() > 100, "key material looks truncated");
+        assert_eq!(key.public_key, "MIIBIjAN");
+
+        resolver.txt.insert(
+            "sel._domainkey.example.org".into(),
+            vec!["unrelated".into()],
+        );
+        assert_eq!(
+            fetch_public_key(&resolver, &sig).await.unwrap_err(),
+            DkimError::NoKeyRecord("sel._domainkey.example.org".into())
+        );
+
+        resolver.txt.clear();
+        assert_eq!(
+            fetch_public_key(&resolver, &sig).await.unwrap_err(),
+            DkimError::NoKeyRecord("sel._domainkey.example.org".into())
+        );
+
+        resolver.failing = true;
+        let err = fetch_public_key(&resolver, &sig).await.unwrap_err();
+        assert!(matches!(err, DkimError::KeyLookupFailed(_)), "{err:?}");
+        assert!(err.is_temporary());
     }
 }

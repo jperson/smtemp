@@ -28,7 +28,6 @@ use replies::{
     OVER_RECIPIENT_LIMIT, RELAY_DENIED, SENDER_NOT_OWNED, SPF_FAILED, SPF_PERMERROR, SPF_TEMPFAIL,
     TLS_ALREADY_ACTIVE, TLS_READY, TLS_UNAVAILABLE, TOO_MANY_RECIPIENTS, TOO_MANY_REFUSED,
 };
-use smtp::SmtpSession;
 use spf::SpfResult;
 
 /// How long a single authority lookup may take before the RCPT is
@@ -74,11 +73,11 @@ pub(crate) fn mail_from_reply(result: &SpfResult) -> smtp::Control {
     use smtp::Control;
     match result {
         SpfResult::Pass | SpfResult::Neutral | SpfResult::SoftFail | SpfResult::None => {
-            Control::accept(UserSession::OK)
+            Control::accept(smtp::reply::OK)
         }
-        SpfResult::Fail => Control::reject(SPF_FAILED),
-        SpfResult::TempError => Control::tempfail(SPF_TEMPFAIL),
-        SpfResult::PermError => Control::reject(SPF_PERMERROR),
+        SpfResult::Fail => Control::refuse(SPF_FAILED),
+        SpfResult::TempError => Control::refuse(SPF_TEMPFAIL),
+        SpfResult::PermError => Control::refuse(SPF_PERMERROR),
     }
 }
 
@@ -429,11 +428,11 @@ impl UserSession {
                     quota_bytes = quota,
                     "recipient deferred: mailbox over quota"
                 );
-                Some(smtp::Control::tempfail(MAILBOX_FULL))
+                Some(smtp::Control::refuse(MAILBOX_FULL))
             }
             Err(e) => {
                 warn!(rcpt = %address, mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED))
+                Some(smtp::Control::refuse(MAILBOX_CHECK_FAILED))
             }
         }
     }
@@ -484,11 +483,11 @@ impl UserSession {
                         quota_bytes = quota,
                         "message deferred: its copies at their real size don't fit the mailbox quota"
                     );
-                    return Some(smtp::Control::tempfail(MAILBOX_FULL));
+                    return Some(smtp::Control::refuse(MAILBOX_FULL));
                 }
                 Err(e) => {
                     warn!(mailbox = %mailbox, error = %format!("{e:#}"), "mailbox usage unavailable; refusing temporarily");
-                    return Some(smtp::Control::tempfail(MAILBOX_CHECK_FAILED));
+                    return Some(smtp::Control::refuse(MAILBOX_CHECK_FAILED));
                 }
             }
         }
@@ -496,36 +495,26 @@ impl UserSession {
     }
 
     /// Ask the recipient authority about `addr`, within
-    /// [`AUTHORITY_TIMEOUT`], on the blocking pool (the authority is
-    /// synchronous).
+    /// [`AUTHORITY_TIMEOUT`].
     ///
     /// Accepted resolutions are cached for the transaction; refusals never
     /// are, so every refusal is observed by the authority exactly once.
-    /// An error, a failed task and a timeout all mean the authority is
-    /// unavailable.
+    /// An error and a timeout both mean the authority is unavailable.
     async fn resolve_recipient(&mut self, addr: &str) -> AuthorityAnswer {
         let cache_key = addr.to_ascii_lowercase();
         if let Some(hit) = self.rcpt_cache.get(&cache_key) {
             return AuthorityAnswer::Accept(hit.clone());
         }
-        let authority = self.cfg.authority.clone();
-        let lookup = addr.to_string();
-        let attempt = tokio::time::timeout(
-            AUTHORITY_TIMEOUT,
-            tokio::task::spawn_blocking(move || authority.resolve(&lookup)),
-        )
-        .await;
+        let attempt =
+            tokio::time::timeout(AUTHORITY_TIMEOUT, self.cfg.authority.resolve(addr)).await;
         match attempt {
-            Ok(Ok(Ok(Resolution::Accept(recipient)))) => {
+            Ok(Ok(Resolution::Accept(recipient))) => {
                 self.rcpt_cache.insert(cache_key, recipient.clone());
                 AuthorityAnswer::Accept(recipient)
             }
-            Ok(Ok(Ok(Resolution::NotHosted))) => AuthorityAnswer::NotHosted,
-            Ok(Ok(Ok(Resolution::Refuse { mode, reason }))) => {
-                AuthorityAnswer::Refuse { mode, reason }
-            }
-            Ok(Ok(Err(e))) => AuthorityAnswer::Unavailable(e.to_string()),
-            Ok(Err(e)) => AuthorityAnswer::Unavailable(format!("authority task failed: {e}")),
+            Ok(Ok(Resolution::NotHosted)) => AuthorityAnswer::NotHosted,
+            Ok(Ok(Resolution::Refuse { mode, reason })) => AuthorityAnswer::Refuse { mode, reason },
+            Ok(Err(e)) => AuthorityAnswer::Unavailable(e.to_string()),
             Err(_) => AuthorityAnswer::Unavailable("authority timed out".into()),
         }
     }
@@ -543,7 +532,7 @@ impl UserSession {
         recipient: authority::Recipient,
     ) -> smtp::Control {
         let Some(txn) = &self.txn else {
-            return smtp::Control::reject(NEED_MAIL);
+            return smtp::Control::refuse(NEED_MAIL);
         };
         // The recipient's size limit: its domain's own
         // `max-message-bytes`, which can only lower the server's.
@@ -560,7 +549,7 @@ impl UserSession {
                 limit,
                 "declared SIZE over the recipient domain's limit",
             );
-            return smtp::Control::reject(OVER_RECIPIENT_LIMIT);
+            return smtp::Control::refuse(OVER_RECIPIENT_LIMIT);
         }
         // One transaction carries one size limit. A recipient whose limit
         // differs from those already accepted is deferred to a separate
@@ -573,7 +562,7 @@ impl UserSession {
                 transaction_limit = txn.limit,
                 "recipient deferred: different message size limit"
             );
-            return smtp::Control::tempfail(DIFFERENT_SIZE_LIMIT);
+            return smtp::Control::refuse(DIFFERENT_SIZE_LIMIT);
         }
         if let Some(reply) = self
             .check_mailbox_quota(&addr, &recipient.mailbox, recipient.quota_bytes)
@@ -585,7 +574,7 @@ impl UserSession {
         // The shared borrow above can't be held across the mutation; the
         // transaction is still there (nothing ends it while this runs).
         let Some(txn) = self.txn.as_mut() else {
-            return smtp::Control::reject(NEED_MAIL);
+            return smtp::Control::refuse(NEED_MAIL);
         };
         txn.add_recipient(
             spool::SpoolRcpt {
@@ -598,7 +587,7 @@ impl UserSession {
             limit,
             quota,
         );
-        smtp::Control::accept(UserSession::OK)
+        smtp::Control::accept(smtp::reply::OK)
     }
 
     /// Evaluate SPF (RFC 7208 `check_host`) for the identity `sender` at
@@ -626,10 +615,9 @@ impl UserSession {
             log_dns_busy(stage);
             return Err(limit::DnsBusy);
         };
-        let resolver = spf::DotResolver::shared(self.cfg.dns.clone());
         let sender = sender.to_string();
         match spf::check_host(
-            &resolver,
+            &*self.cfg.dns,
             self.peer.ip(),
             &sender,
             domain.to_string(),
@@ -648,8 +636,8 @@ impl UserSession {
 
 impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
-    async fn server_greet(&self) -> Vec<u8> {
-        format!("220 {} SMTP service ready\r\n", self.cfg.domain).into_bytes()
+    async fn server_greet(&self) -> smtp::Reply {
+        smtp::Reply::owned(220, format!("{} SMTP service ready", self.cfg.domain))
     }
 
     #[instrument(skip(self, arg), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
@@ -659,7 +647,7 @@ impl smtp::SmtpSession for UserSession {
             // Refused before it is recorded: the rejected HELO leaves the
             // session Idle, so nothing reaches the spool or `Received:`.
             info!(helo = ?h, "helo refused: invalid identity");
-            return smtp::Control::reject(BAD_HELO);
+            return smtp::Control::refuse(BAD_HELO);
         }
         self.helo = Some(h.to_string());
 
@@ -685,7 +673,7 @@ impl smtp::SmtpSession for UserSession {
         info!(spf_helo = ?self.spf_helo, "helo identity spf");
 
         if self.spf_helo == Some(SpfResult::Fail) {
-            return smtp::Control::reject(SPF_FAILED);
+            return smtp::Control::refuse(SPF_FAILED);
         }
         // RFC 5321 §4.1.4: an accepted HELO/EHLO resets the session as RSET
         // does, so a transaction in progress ends here.
@@ -693,41 +681,42 @@ impl smtp::SmtpSession for UserSession {
 
         if !ehlo {
             // HELO: single-line reply (RFC 5321 Section 4.1.1.1).
-            return smtp::Control::accept(format!(
-                "250 {} Hello [{}]\r\n",
-                self.cfg.domain,
-                self.peer.ip()
+            return smtp::Control::accept(smtp::Reply::owned(
+                250,
+                format!("{} Hello [{}]", self.cfg.domain, self.peer.ip()),
             ));
         }
 
-        // EHLO: multiline capability response (RFC 5321 Section 3.2 —
-        // continuations with a dash, final line with a space).
-        let mut reply = format!("250-{} Hello [{}]\r\n", self.cfg.domain, self.peer.ip());
-        // RFC 1870: the size we actually enforce at DATA time.
-        reply.push_str(&format!("250-SIZE {}\r\n", self.cfg.max_data));
+        // EHLO: multiline capability response (RFC 5321 Section 3.2),
+        // one line per keyword; `Reply` writes the dashes.
+        let mut lines = vec![
+            format!("{} Hello [{}]", self.cfg.domain, self.peer.ip()),
+            // RFC 1870: the size we actually enforce at DATA time.
+            format!("SIZE {}", self.cfg.max_data),
+        ];
         // RFC 3207 Section 2: advertise STARTTLS while TLS is not yet
         // active; it MUST NOT be advertised on an established TLS
         // connection.
         if self.starttls_available && !self.tls_active {
-            reply.push_str("250-STARTTLS\r\n");
+            lines.push("STARTTLS".into());
         }
         // AUTH only on submission listeners, and (RFC 8310 Section 2) only
         // on an encrypted session — credentials must not traverse
         // plaintext. The MX never offers it.
         if self.mode.is_submission() && self.tls_active && self.cfg.auth.is_some() {
-            reply.push_str("250-AUTH PLAIN LOGIN\r\n");
+            lines.push("AUTH PLAIN LOGIN".into());
         }
-        reply.push_str("250 HELP\r\n");
-        smtp::Control::accept(reply)
+        lines.push("HELP".into());
+        smtp::Control::accept(smtp::Reply::owned(250, lines.join("\n")))
     }
 
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn starttls(&mut self) -> smtp::Control {
         if self.tls_active {
-            return smtp::Control::reject(TLS_ALREADY_ACTIVE);
+            return smtp::Control::refuse(TLS_ALREADY_ACTIVE);
         }
         if !self.starttls_available {
-            return smtp::Control::tempfail(TLS_UNAVAILABLE);
+            return smtp::Control::refuse(TLS_UNAVAILABLE);
         }
         smtp::Control::upgrade(TLS_READY)
     }
@@ -770,21 +759,21 @@ impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self, path), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn mail_from(&mut self, path: &str) -> smtp::Control {
         if self.txn.is_some() {
-            return smtp::Control::reject(UserSession::MULTI_MAIL);
+            return smtp::Control::refuse(smtp::reply::MULTI_MAIL);
         }
         // Submission is for authenticated users only (RFC 6409 §4.3).
         if self.mode.is_submission() && self.authenticated.is_none() {
-            return smtp::Control::reject(AUTH_REQUIRED);
+            return smtp::Control::refuse(AUTH_REQUIRED);
         }
 
         // No new transaction while storage is low: the sender retries, and
         // mail already accepted keeps the remaining space for delivery.
         if self.storage_is_low() {
-            return smtp::Control::tempfail(INSUFFICIENT_STORAGE);
+            return smtp::Control::refuse(INSUFFICIENT_STORAGE);
         }
 
         let Some((addr, params)) = clean_path(path) else {
-            return smtp::Control::reject(BAD_ADDRESS);
+            return smtp::Control::refuse(BAD_ADDRESS);
         };
         // RFC 1870: a declared size over the advertised limit is refused
         // up front, before any data is transferred.
@@ -796,7 +785,7 @@ impl smtp::SmtpSession for UserSession {
                 self.cfg.max_data,
                 "declared SIZE over the server limit",
             );
-            return smtp::Control::reject(MESSAGE_TOO_BIG);
+            return smtp::Control::refuse(MESSAGE_TOO_BIG);
         }
         // RFC 5321 §4.1.2: a non-null reverse-path is a mailbox with a
         // domain. Anything else is refused before SPF: its "domain" would
@@ -806,7 +795,7 @@ impl smtp::SmtpSession for UserSession {
         // (AUDIT_20261126 R2).
         if !addr.is_empty() && !valid_reverse_path(addr) {
             info!(mail_from = ?addr, "mail from refused: invalid address syntax");
-            return smtp::Control::reject(BAD_ADDRESS);
+            return smtp::Control::refuse(BAD_ADDRESS);
         }
         let addr = addr.to_string();
 
@@ -821,7 +810,7 @@ impl smtp::SmtpSession for UserSession {
         } else {
             match path_domain(&addr) {
                 Some(domain) => Some((addr.clone(), domain.to_string())),
-                None => return smtp::Control::reject(BAD_ADDRESS),
+                None => return smtp::Control::refuse(BAD_ADDRESS),
             }
         };
 
@@ -843,7 +832,7 @@ impl smtp::SmtpSession for UserSession {
                     mail_from = %addr,
                     "authenticated sender refused: address not granted to this user"
                 );
-                return smtp::Control::reject(SENDER_NOT_OWNED);
+                return smtp::Control::refuse(SENDER_NOT_OWNED);
             }
             info!(
                 auth_user = self.authenticated.as_deref().unwrap_or("?"),
@@ -856,7 +845,7 @@ impl smtp::SmtpSession for UserSession {
                 None,
                 self.cfg.max_data,
             ));
-            return smtp::Control::accept(UserSession::OK);
+            return smtp::Control::accept(smtp::reply::OK);
         }
 
         let result = match identity {
@@ -865,7 +854,7 @@ impl smtp::SmtpSession for UserSession {
             Some((sender, domain)) => {
                 match self.evaluate_spf("mail_from", &sender, &domain).await {
                     Ok(result) => result,
-                    Err(limit::DnsBusy) => return smtp::Control::tempfail(DNS_BUSY),
+                    Err(limit::DnsBusy) => return smtp::Control::refuse(DNS_BUSY),
                 }
             }
             // No SPF-checkable identity: nothing to assert.
@@ -893,7 +882,7 @@ impl smtp::SmtpSession for UserSession {
         // The envelope sender must come first (RFC 5321 Section 3.3: the
         // transaction is MAIL, then RCPT, then DATA).
         let Some(txn) = &self.txn else {
-            return smtp::Control::reject(NEED_MAIL);
+            return smtp::Control::refuse(NEED_MAIL);
         };
         // Address probing: a connection that has had too many refusals, or
         // from an IP that has, ends here, before the authority is asked, so
@@ -914,15 +903,15 @@ impl smtp::SmtpSession for UserSession {
         }
         // RFC 5321 Section 4.5.3.1.8: at least 100 recipients.
         if txn.rcpt_to.len() >= MAX_RCPT {
-            return smtp::Control::tempfail(TOO_MANY_RECIPIENTS);
+            return smtp::Control::refuse(TOO_MANY_RECIPIENTS);
         }
 
         let Some((addr, _params)) = clean_path(path) else {
-            return smtp::Control::reject(BAD_RCPT);
+            return smtp::Control::refuse(BAD_RCPT);
         };
         let addr = addr.to_string();
         let Some(domain) = path_domain(&addr).map(str::to_ascii_lowercase) else {
-            return smtp::Control::reject(BAD_RCPT);
+            return smtp::Control::refuse(BAD_RCPT);
         };
 
         // The local-part becomes a filesystem path in maildir delivery.
@@ -935,7 +924,7 @@ impl smtp::SmtpSession for UserSession {
         // than the RFC's full atext set.
         if let Some(reason) = unsafe_local_part(&addr) {
             info!(rcpt = %addr, reason, "unsafe mailbox local-part refused");
-            return smtp::Control::reject(BAD_RCPT);
+            return smtp::Control::refuse(BAD_RCPT);
         }
 
         // Relay access is closed and policy-owned by the authority: it
@@ -948,7 +937,7 @@ impl smtp::SmtpSession for UserSession {
             AuthorityAnswer::NotHosted => {
                 self.count_refusal();
                 info!(rcpt = %addr, domain = %domain, "relay access denied");
-                smtp::Control::reject(RELAY_DENIED)
+                smtp::Control::refuse(RELAY_DENIED)
             }
             AuthorityAnswer::Refuse { mode, reason } => {
                 self.count_refusal();
@@ -966,7 +955,7 @@ impl smtp::SmtpSession for UserSession {
                     reason = ?reason,
                     "recipient refused"
                 );
-                smtp::Control::reject(NO_SUCH_MAILBOX)
+                smtp::Control::refuse(NO_SUCH_MAILBOX)
             }
             AuthorityAnswer::Unavailable(message) => {
                 warn!(
@@ -975,7 +964,7 @@ impl smtp::SmtpSession for UserSession {
                     error = %message,
                     "authority unavailable; refusing temporarily"
                 );
-                smtp::Control::tempfail(AUTHORITY_UNAVAILABLE)
+                smtp::Control::refuse(AUTHORITY_UNAVAILABLE)
             }
         }
     }
@@ -987,8 +976,8 @@ impl smtp::SmtpSession for UserSession {
         // Without a transaction (no MAIL, or a rejected one) there are no
         // recipients either.
         match &self.txn {
-            Some(txn) if !txn.rcpt_to.is_empty() => smtp::Control::accept(UserSession::SEND_DATA),
-            _ => smtp::Control::reject(NO_RECIPIENTS),
+            Some(txn) if !txn.rcpt_to.is_empty() => smtp::Control::accept(smtp::reply::SEND_DATA),
+            _ => smtp::Control::refuse(NO_RECIPIENTS),
         }
     }
 
@@ -1003,7 +992,7 @@ impl smtp::SmtpSession for UserSession {
         // recipients' domain limit if lower) across the whole message.
         // DATA is only accepted inside a transaction (`start_data`).
         let Some(txn) = self.txn.as_mut() else {
-            return smtp::DataControl::Abort(NO_RECIPIENTS.to_vec());
+            return smtp::DataControl::Abort(NO_RECIPIENTS);
         };
         txn.received += line.len();
         if txn.received > txn.limit {
@@ -1016,21 +1005,21 @@ impl smtp::SmtpSession for UserSession {
                 limit,
                 "message data over the size limit; rest of the transfer discarded",
             );
-            return smtp::DataControl::Abort(MESSAGE_TOO_BIG.to_vec());
+            return smtp::DataControl::Abort(MESSAGE_TOO_BIG);
         }
         txn.data.extend_from_slice(line);
         smtp::DataControl::Continue
     }
 
-    async fn data_line_too_long(&mut self) -> Vec<u8> {
+    async fn data_line_too_long(&mut self, limit: usize) -> smtp::Reply {
         // Logged like an oversized message.
         self.log_size_refusal(
             "data_line",
             self.txn.as_ref().map(|t| t.received as u64),
-            Self::MAX_DATA_LINE,
+            limit,
             "a message line exceeded the line-length limit; rest of the transfer discarded",
         );
-        Self::DATA_LINE_TOO_LONG.to_vec()
+        smtp::reply::DATA_LINE_TOO_LONG
     }
 
     async fn shutdown_signal(&self) {
@@ -1067,7 +1056,7 @@ impl smtp::SmtpSession for UserSession {
     #[instrument(skip(self), fields(session = self.session_id.to_string(), peer = self.peer.to_string()))]
     async fn reset(&mut self) -> smtp::Control {
         self.clear_envelope();
-        smtp::Control::accept(UserSession::OK)
+        smtp::Control::accept(smtp::reply::OK)
     }
 }
 
@@ -1120,6 +1109,7 @@ mod tests {
     use super::replies::*;
     use super::*;
     use crate::testutil::*;
+    use smtp::SmtpSession as _;
 
     use std::sync::Arc;
     use std::time::Duration;
@@ -1167,20 +1157,23 @@ mod tests {
         ] {
             let control = mail_from_reply(&result);
             assert!(control.is_accept(), "{result:?} should accept");
-            assert_eq!(control.reply(), UserSession::OK);
+            assert_eq!(control.reply(), &smtp::reply::OK);
         }
         // Rejected.
-        assert_eq!(mail_from_reply(&SpfResult::Fail).reply(), SPF_FAILED);
+        assert_eq!(mail_from_reply(&SpfResult::Fail).reply(), &SPF_FAILED);
         assert_eq!(
             mail_from_reply(&SpfResult::PermError).reply(),
-            SPF_PERMERROR
+            &SPF_PERMERROR
         );
         // Retryable.
         assert!(matches!(
             mail_from_reply(&SpfResult::TempError),
-            Control::Tempfail(_)
+            Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Transient
         ));
-        assert_eq!(mail_from_reply(&SpfResult::TempError).reply(), SPF_TEMPFAIL);
+        assert_eq!(
+            mail_from_reply(&SpfResult::TempError).reply(),
+            &SPF_TEMPFAIL
+        );
     }
 
     /// Per-IP DNS limit (DESIGN §9): with this source IP's share
@@ -1212,7 +1205,7 @@ mod tests {
 
         // MAIL FROM: 451, nothing recorded, so it can be retried.
         let control = session.mail_from("<a@sender.example>").await;
-        assert_eq!(control, smtp::Control::tempfail(DNS_BUSY));
+        assert_eq!(control, smtp::Control::refuse(DNS_BUSY));
         assert!(session.txn.is_none());
 
         // End-of-data: 451 rather than skipping DKIM/DMARC; the envelope
@@ -1220,7 +1213,7 @@ mod tests {
         session.begin("a@sender.example");
         session.t().data = b"From: a@sender.example\r\nSubject: t\r\n\r\nbody\r\n".to_vec();
         let control = session.end_data().await;
-        assert_eq!(control, smtp::Control::tempfail(DNS_BUSY));
+        assert_eq!(control, smtp::Control::refuse(DNS_BUSY));
         assert!(session.txn.is_none());
         assert_eq!(dns_limit.stats().refusals, 3);
 
@@ -1228,7 +1221,7 @@ mod tests {
         // resolver now gives the ordinary SPF TempError reply instead.
         drop(held);
         let control = session.mail_from("<a@sender.example>").await;
-        assert_eq!(control, smtp::Control::tempfail(SPF_TEMPFAIL));
+        assert_eq!(control, smtp::Control::refuse(SPF_TEMPFAIL));
         assert_eq!(
             dns_limit.stats().active_ips,
             0,
@@ -1263,11 +1256,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(aborted.as_deref(), Some(MESSAGE_TOO_BIG));
+        assert_eq!(aborted, Some(MESSAGE_TOO_BIG));
 
         // The terminator of the discarded transfer ends the transaction.
-        let (reply, next) = session.handler(&state, b".\r\n").await;
-        assert!(reply.is_empty());
+        let (reply, next) = smtp::server::step(&mut session, &state, b".\r\n").await;
+        assert!(reply.is_none());
         assert_eq!(next, smtp::SmtpState::Ready);
         assert!(session.txn.is_none());
 
@@ -1292,10 +1285,10 @@ mod tests {
         assert!(session.rcpt_to("<b@small.example>").await.is_accept());
         assert_eq!(
             session.rcpt_to("<c@big.example>").await,
-            smtp::Control::tempfail(
-                b"452 4.5.3 Recipient has a different size limit; send it in a separate transaction\r\n"
-                    .to_vec()
-            )
+            smtp::Control::refuse(smtp::Reply::new(
+                452,
+                "4.5.3 Recipient has a different size limit; send it in a separate transaction"
+            ))
         );
         assert_eq!(session.t().rcpt_to.len(), 2);
         assert_eq!(session.t().limit, 2048);
@@ -1306,7 +1299,7 @@ mod tests {
         assert!(session.rcpt_to("<c@big.example>").await.is_accept());
         assert!(matches!(
             session.rcpt_to("<a@small.example>").await,
-            smtp::Control::Tempfail(_)
+            smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Transient
         ));
         assert_eq!(session.t().limit, cfg.max_data);
     }
@@ -1323,7 +1316,7 @@ mod tests {
         // Over the server limit: refused at MAIL FROM (no DNS involved).
         assert_eq!(
             session.mail_from("<x@sender.example> SIZE=2000000").await,
-            smtp::Control::reject(MESSAGE_TOO_BIG)
+            smtp::Control::refuse(MESSAGE_TOO_BIG)
         );
 
         // Under the server limit but over small.example's.
@@ -1331,9 +1324,10 @@ mod tests {
         session.t().declared_size = Some(4096);
         assert_eq!(
             session.rcpt_to("<a@small.example>").await,
-            smtp::Control::reject(
-                b"552 5.3.4 Message size exceeds the recipient's limit\r\n".to_vec()
-            )
+            smtp::Control::refuse(smtp::Reply::new(
+                552,
+                "5.3.4 Message size exceeds the recipient's limit"
+            ))
         );
         assert!(session.t().rcpt_to.is_empty());
         // The same message is fine for the domain without a limit.
@@ -1361,7 +1355,7 @@ mod tests {
                 .to_vec();
         let started = std::time::Instant::now();
         let control = session.end_data().await;
-        assert_eq!(control, smtp::Control::tempfail(EOD_DNS_TIMEOUT));
+        assert_eq!(control, smtp::Control::refuse(EOD_DNS_TIMEOUT));
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "{:?}",
@@ -1379,7 +1373,7 @@ mod tests {
         session.t().data = b"From: a@example.org\r\nSubject: t\r\n\r\nbody\r\n".to_vec();
         let started = std::time::Instant::now();
         let control = session.end_data().await;
-        assert_eq!(control, smtp::Control::tempfail(EOD_DNS_TIMEOUT));
+        assert_eq!(control, smtp::Control::refuse(EOD_DNS_TIMEOUT));
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "{:?}",
@@ -1423,7 +1417,7 @@ mod tests {
         let control = session.end_data().await;
 
         assert!(
-            matches!(control, smtp::Control::Reject(_)),
+            matches!(control, smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent),
             "an unsigned spoof must be rejected even after a verified facebook.com\n             signature on the same connection: {control:?}"
         );
         assert_eq!(
@@ -1443,7 +1437,7 @@ mod tests {
         session.begin("x@attacker.example");
         session.t().data = b"From: ceo@victim.example\r\nSubject: spoof\r\n\r\nbody\r\n".to_vec();
         let control = session.end_data().await;
-        assert_eq!(control, smtp::Control::tempfail(DMARC_TEMPFAIL));
+        assert_eq!(control, smtp::Control::refuse(DMARC_TEMPFAIL));
         assert!(session.txn.is_none(), "the transaction is over");
         assert_eq!(session.message_count, 1);
     }
@@ -1456,10 +1450,13 @@ mod tests {
         let cfg = tests::size_limit_session(dir.path());
         let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         let state = smtp::SmtpState::Idle;
-        let (reply, next) = session
-            .handler(&state, b"EHLO evil.example\rX-Injected: yes\r\n")
-            .await;
-        assert_eq!(reply, BAD_HELO);
+        let (reply, next) = smtp::server::step(
+            &mut session,
+            &state,
+            b"EHLO evil.example\rX-Injected: yes\r\n",
+        )
+        .await;
+        assert_eq!(reply, Some(BAD_HELO));
         assert_eq!(next, smtp::SmtpState::Idle);
         assert_eq!(session.helo, None);
     }
@@ -1499,25 +1496,18 @@ mod tests {
         s.mode = ListenerMode::Submission;
         let state = smtp::SmtpState::Ready;
 
-        let (reply, next) = s.handler(&state, b"AUTH LOGIN\r\n").await;
-        assert!(reply.starts_with(b"334 VXNlcm5hbWU6"), "username prompt");
-        let (reply, next) = s.handler(&next, b64("alice").as_bytes()).await;
-        assert!(reply.starts_with(b"334 UGFzc3dvcmQ6"), "password prompt");
-        let (reply, next) = s.handler(&next, b"*\r\n").await;
-        assert!(reply.starts_with(b"501"), "aborted");
+        let (reply, next) = smtp::server::step(&mut s, &state, b"AUTH LOGIN\r\n").await;
+        assert_eq!(reply, Some(USERNAME_PROMPT), "username prompt");
+        let (reply, next) = smtp::server::step(&mut s, &next, b64("alice").as_bytes()).await;
+        assert_eq!(reply, Some(PASSWORD_PROMPT), "password prompt");
+        let (reply, next) = smtp::server::step(&mut s, &next, b"*\r\n").await;
+        assert_eq!(reply, Some(smtp::reply::AUTH_ABORTED), "aborted");
 
-        let (reply, next) = s.handler(&next, b"auth login\r\n").await;
-        assert!(
-            reply.starts_with(b"334 VXNlcm5hbWU6"),
-            "fresh username prompt"
-        );
+        let (reply, next) = smtp::server::step(&mut s, &next, b"auth login\r\n").await;
+        assert_eq!(reply, Some(USERNAME_PROMPT), "fresh username prompt");
         // alice's password, sent where the user name belongs.
-        let (reply, _) = s.handler(&next, b64("pw").as_bytes()).await;
-        assert!(
-            reply.starts_with(b"334 UGFzc3dvcmQ6"),
-            "{}",
-            String::from_utf8_lossy(&reply)
-        );
+        let (reply, _) = smtp::server::step(&mut s, &next, b64("pw").as_bytes()).await;
+        assert_eq!(reply, Some(PASSWORD_PROMPT));
         assert_eq!(s.authenticated, None);
     }
 
@@ -1537,7 +1527,10 @@ mod tests {
         let wrong = b64("\0alice\0wrong");
         for _ in 0..auth::MAX_FAILURES_PER_SESSION {
             let reply = s.auth("PLAIN", Some(wrong.as_bytes())).await.into_reply();
-            assert_eq!(reply, b"535 5.7.8 Authentication credentials invalid\r\n");
+            assert_eq!(
+                reply,
+                smtp::Reply::new(535, "5.7.8 Authentication credentials invalid")
+            );
         }
         let right = b64("\0alice\0pw");
         assert_eq!(
@@ -1545,7 +1538,7 @@ mod tests {
             AUTH_TOO_MANY_FAILURES
         );
         // LOGIN reaches the same check at its password step.
-        assert!(s.auth("LOGIN", None).await.reply().starts_with(b"334 "));
+        assert_eq!(s.auth("LOGIN", None).await.reply().code(), 334);
         s.auth_line(b64("alice").as_bytes()).await;
         assert_eq!(
             s.auth_line(b64("pw").as_bytes()).await.into_reply(),
@@ -1598,6 +1591,17 @@ mod tests {
             )
             .unwrap(),
         ));
+        // tracing-core caches each callsite's interest globally. While a
+        // single dispatcher is registered, a callsite first reached on
+        // another test's thread (which has no subscriber) is cached as
+        // never enabled, and the capture below would miss its events
+        // (the test failed about half the time when run with only the
+        // auth tests). With a second live dispatcher, tracing-core asks
+        // each registered dispatcher instead, so the decision is made per
+        // event, by the thread's own subscriber. Created first, so
+        // registering the capture rebuilds every cached interest.
+        let _second_dispatcher =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(capture.clone())
@@ -1615,11 +1619,11 @@ mod tests {
         // Failure then success: both emit events inside the AUTH span.
         assert_eq!(
             s.auth("PLAIN", Some(wrong.as_bytes())).await.into_reply(),
-            b"535 5.7.8 Authentication credentials invalid\r\n"
+            smtp::Reply::new(535, "5.7.8 Authentication credentials invalid")
         );
         assert_eq!(
             s.auth("PLAIN", Some(token.as_bytes())).await.into_reply(),
-            b"235 2.7.0 Authentication successful\r\n"
+            smtp::Reply::new(235, "2.7.0 Authentication successful")
         );
         drop(guard);
 
@@ -1668,7 +1672,7 @@ mod tests {
         drop(held);
         assert_eq!(
             s.auth("PLAIN", Some(right.as_bytes())).await.into_reply(),
-            b"235 2.7.0 Authentication successful\r\n"
+            smtp::Reply::new(235, "2.7.0 Authentication successful")
         );
     }
 
@@ -1686,7 +1690,7 @@ mod tests {
         mx.tls_active = true;
         assert_eq!(
             mx.auth("PLAIN", Some(right.as_bytes())).await.into_reply(),
-            b"502 5.5.1 Authentication not supported\r\n"
+            smtp::Reply::new(502, "5.5.1 Authentication not supported")
         );
         assert_eq!(mx.authenticated, None);
 
@@ -1698,11 +1702,12 @@ mod tests {
             AUTH_REQUIRED
         );
         assert!(sub.txn.is_none());
-        assert!(
+        assert_eq!(
             sub.auth("PLAIN", Some(right.as_bytes()))
                 .await
                 .reply()
-                .starts_with(b"235 ")
+                .code(),
+            235
         );
     }
 
@@ -1755,7 +1760,6 @@ mod tests {
         let cfg = session_cfg(dir.path());
         // Authors spanning several domains, and group syntax, are already
         // refused by the RFC 7489 malformed-From check, before this one.
-        let malformed: &[u8] = b"550 5.7.1 Message rejected: missing or malformed From header\r\n";
         for (from, expected) in [
             ("From: CEO <ceo@victim.example>", FROM_NOT_OWNED),
             (
@@ -1763,8 +1767,8 @@ mod tests {
                 FROM_NOT_OWNED,
             ),
             ("From: alice@example.org, bob@example.org", FROM_NOT_OWNED),
-            ("From: alice@example.org, ceo@victim.example", malformed),
-            ("From: undisclosed:;", malformed),
+            ("From: alice@example.org, ceo@victim.example", FROM_MISSING),
+            ("From: undisclosed:;", FROM_MISSING),
         ] {
             let mut s = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
             s.authenticated = Some("alice".into());
@@ -1867,7 +1871,7 @@ mod tests {
                 ));
             }
             let reply = s.end_data().await.into_reply();
-            assert_eq!(reply, UserSession::OK.to_vec(), "message with {header:?}");
+            assert_eq!(reply, smtp::reply::OK, "message with {header:?}");
             assert!(s.txn.is_none(), "transaction cleared");
         }
     }
@@ -1894,7 +1898,7 @@ mod tests {
                 smtp::DataControl::Continue
             ));
         }
-        assert_eq!(s.end_data().await.into_reply(), UserSession::OK.to_vec());
+        assert_eq!(s.end_data().await.into_reply(), smtp::reply::OK);
 
         let stored = spool.messages();
         assert_eq!(stored.len(), 1, "exactly one message spooled");
@@ -1961,7 +1965,7 @@ mod tests {
         assert!(session.txn.is_none());
         assert_eq!(
             session.rcpt_to("<c@big.example>").await,
-            smtp::Control::reject(b"503 5.5.1 Error: need MAIL command\r\n".to_vec())
+            smtp::Control::refuse(smtp::Reply::new(503, "5.5.1 Error: need MAIL command"))
         );
     }
 
@@ -1974,7 +1978,7 @@ mod tests {
         let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert_eq!(
             session.end_data().await,
-            smtp::Control::reject(NO_RECIPIENTS)
+            smtp::Control::refuse(NO_RECIPIENTS)
         );
         assert_eq!(session.message_count, 0, "no message without a transaction");
 
@@ -1983,7 +1987,7 @@ mod tests {
         session.t().data = b"Subject: x\rFrom: a@b.example\r\n\r\nbody\r\n".to_vec();
         assert_eq!(
             session.end_data().await,
-            smtp::Control::reject(BARE_CR_IN_HEADER)
+            smtp::Control::refuse(BARE_CR_IN_HEADER)
         );
         assert!(session.txn.is_none());
         assert_eq!(session.message_count, 1);
@@ -2020,7 +2024,7 @@ mod tests {
         session.begin("x@sender.example");
         assert_eq!(
             session.rcpt_to("<a@small.example>").await,
-            smtp::Control::tempfail(crate::quota::MAILBOX_FULL)
+            smtp::Control::refuse(crate::quota::MAILBOX_FULL)
         );
         assert!(session.rcpt_to("<b@small.example>").await.is_accept());
         assert_eq!(session.t().rcpt_to.len(), 1, "only b was accepted");
@@ -2031,7 +2035,7 @@ mod tests {
         session.t().declared_size = Some(60);
         assert_eq!(
             session.rcpt_to("<b@small.example>").await,
-            smtp::Control::tempfail(crate::quota::MAILBOX_FULL)
+            smtp::Control::refuse(crate::quota::MAILBOX_FULL)
         );
     }
 
@@ -2077,7 +2081,7 @@ mod tests {
         }
         assert_eq!(
             session.rcpt_to("<d@catch.example>").await,
-            smtp::Control::tempfail(crate::quota::MAILBOX_FULL)
+            smtp::Control::refuse(crate::quota::MAILBOX_FULL)
         );
 
         // Undeclared: nothing is known at RCPT, so every copy is accepted
@@ -2096,7 +2100,7 @@ mod tests {
             format!("From: x@sender.example\r\n\r\n{}", "x".repeat(1800)).into_bytes();
         assert_eq!(
             session.end_data().await,
-            smtp::Control::tempfail(crate::quota::MAILBOX_FULL)
+            smtp::Control::refuse(crate::quota::MAILBOX_FULL)
         );
     }
 
@@ -2279,7 +2283,7 @@ mod tests {
         let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert_eq!(
             session.mail_from("<x@sender.example>").await,
-            smtp::Control::tempfail(crate::quota::INSUFFICIENT_STORAGE)
+            smtp::Control::refuse(crate::quota::INSUFFICIENT_STORAGE)
         );
         assert!(session.txn.is_none());
 
@@ -2288,7 +2292,7 @@ mod tests {
         session.t().data = b"From: x@sender.example\r\n\r\nbody\r\n".to_vec();
         assert_eq!(
             session.end_data().await,
-            smtp::Control::tempfail(crate::quota::INSUFFICIENT_STORAGE)
+            smtp::Control::refuse(crate::quota::INSUFFICIENT_STORAGE)
         );
         assert!(session.txn.is_none());
     }
@@ -2339,7 +2343,7 @@ mod tests {
         assert!(session.rcpt_to("<open@q.example>").await.is_accept());
         assert_eq!(
             session.rcpt_to("<std@q.example>").await,
-            smtp::Control::tempfail(crate::quota::MAILBOX_FULL)
+            smtp::Control::refuse(crate::quota::MAILBOX_FULL)
         );
     }
 
@@ -2358,7 +2362,7 @@ mod tests {
         for rcpt in ["<nobody@small.example>", "<ghost@small.example>"] {
             assert_eq!(
                 session.rcpt_to(rcpt).await,
-                smtp::Control::reject(b"550 5.1.1 No such mailbox\r\n".to_vec())
+                smtp::Control::refuse(smtp::Reply::new(550, "5.1.1 No such mailbox"))
             );
         }
         assert!(
@@ -2371,7 +2375,7 @@ mod tests {
         session.begin("x@sender.example");
         assert_eq!(
             session.rcpt_to("<victim@elsewhere.example>").await,
-            smtp::Control::reject(b"550 5.7.1 Relay access denied\r\n".to_vec())
+            smtp::Control::refuse(smtp::Reply::new(550, "5.7.1 Relay access denied"))
         );
         assert_eq!(
             session.rcpt_to("<b@small.example>").await,
@@ -2394,7 +2398,7 @@ mod tests {
         for rcpt in ["<nobody@small.example>", "<ghost@small.example>"] {
             assert!(matches!(
                 first.rcpt_to(rcpt).await,
-                smtp::Control::Reject(_)
+                smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent
             ));
         }
 
@@ -2539,10 +2543,10 @@ mod tests {
             session.t().data = message.to_vec();
             let reply = session.end_data().await;
             if expect_temp {
-                assert_eq!(reply, smtp::Control::tempfail(DMARC_TEMPFAIL), "SERVFAIL");
+                assert_eq!(reply, smtp::Control::refuse(DMARC_TEMPFAIL), "SERVFAIL");
             } else {
                 assert!(
-                    matches!(reply, smtp::Control::Reject(_)),
+                    matches!(reply, smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent),
                     "NXDOMAIN: {reply:?}"
                 );
             }
@@ -2716,7 +2720,7 @@ mod tests {
         let mut session = UserSession::for_test("127.0.0.1:40000".parse().unwrap(), false, &cfg);
         assert!(matches!(
             session.mail_from("<ceo@paypal.com>").await,
-            smtp::Control::Reject(_)
+            smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent
         ));
     }
 
@@ -2862,14 +2866,14 @@ mod tests {
         // The plain subdomain: sp=reject applies, the message is refused.
         let plain = sp_policy_verdict(&cfg, "ceo@sub.paypal.com").await;
         assert!(
-            matches!(plain, smtp::Control::Reject(_)),
+            matches!(plain, smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent),
             "expected the subdomain policy: {plain:?}"
         );
         // The same subdomain with a trailing dot left in the domain: the
         // parent's p=none is used instead, and the message is accepted.
         let dotted = sp_policy_verdict(&cfg, "ceo@sub.paypal.com..").await;
         assert!(
-            matches!(dotted, smtp::Control::Reject(_),),
+            matches!(dotted, smtp::Control::Refuse(ref r) if r.class() == smtp::ReplyClass::Permanent,),
             "a trailing dot skips sp=reject and the message is delivered: {dotted:?}"
         );
     }

@@ -47,13 +47,16 @@ mailserv/     the server: startup, listeners, privilege drop, accept loop;
               main.rs composes it from the crates below
 mx/           the receiving-server components: the built-in session policy,
               spool, delivery, recipient authority, AUTH, limits
-smtp/         wire protocol: state machine, framing, DATA transparency
-spf/          RFC 7208 evaluation over an abstract resolver (SpfResolver)
+smtp/         wire protocol: Conversation (state machine, framing, DATA
+              transparency, Limits), the SmtpSession policy trait, replies
+spf/          RFC 7208 evaluation, generic over dns::Resolver
 dmarc/        RFC 7489 records, policy discovery, alignment, policy
+              (generic over dns::Resolver)
 dkim/         RFC 6376/8463 verification (RSA, Ed25519)
 mailparse/    RFC 5322/2045/2047 headers: raw byte view, mailbox-lists, encoded-words;
               typed (pest) view behind `typed`
-dns/          DNS wire codec, pipelined DNS-over-TLS client, TTL cache
+dns/          DNS wire codec, pipelined DNS-over-TLS client, TTL cache;
+              the Resolver trait (TXT, A, AAAA, MX, PTR) the checks use
 domain/       domain names: the wire limits (check_name) and the one hostname
               rule every comparison uses (normalize_domain); no dependencies
 dnsq/         DNS query CLI
@@ -68,7 +71,7 @@ mailserv  → mx, smtp, dns, dmarc, spf
 mx        → smtp, spf, dkim, dmarc, mailparse, dns, domain
 spf       → dns
 dkim      → mailparse, dns
-dmarc     → spf (the SpfResolver trait only), domain
+dmarc     → dns (the Resolver trait), domain
 dns       → domain
 mailparse → domain
 ```
@@ -105,12 +108,17 @@ config.rs      Settings: every option, defined once (a macro makes each an
                (what the server uses) + MxConfig (what the policy uses);
                startup checks
 server.rs      Startup (TLS, resolver CA, binding; create_owned_dirs for the
-               caller) and Server (accept_loop, signals and reload hooks,
-               graceful_shutdown, handle_connection: drives one session over
-               TCP/TLS). Generic over the session type; builds no session,
-               opens no store, loads no credentials, and doesn't use `mx`
+               caller) and Server (run, on_reload). Generic over the session
+               type; builds no session, opens no store, loads no credentials,
+               and doesn't use `mx`
+  server/accept.rs      the accept loop: limits, one task per connection,
+                        SIGHUP's reload hooks
+  server/shutdown.rs    SIGTERM/SIGINT and the graceful shutdown
+  server/connection.rs  handle_connection: one session over TCP, implicit
+                        TLS or STARTTLS (and the end-to-end connection tests)
 admission.rs   the accept loop's limits: ConnectionLimiter (per-IP concurrency
-               and rate), the server-wide cap
+               and rate), the server-wide cap, and the 421 refusals
+               (spawn_refusal, refuse)
 compose.rs     the stock wiring of mx from the whole Config: load_auth,
                prepare_storage, Stores::start, authority_from_config (with the
                hosted-domain set), mx_session_config, credentials_reloader
@@ -138,9 +146,9 @@ verdict.rs     DKIM/DMARC summaries recorded with each message
 quota.rs       storage limits: mailbox quota, free-disk floor
 auth.rs        AuthConfig: the credentials file, reload, the checked login
   auth/password.rs    argon2id hashing, hash parsing and strength
-  auth/grants.rs      SenderGrants (--auth-senders)
+  auth/grants.rs      SenderGrants (--auth-senders-file)
 authority.rs   recipient authority: RecipientResolver, Resolution, Recipient
-  authority/file.rs   FileAuthority (the JSON file, hot-reloaded)
+  authority/file.rs   FileAuthority (the JSON file, re-read on SIGHUP)
   authority/fixed.rs  StaticAuthority (every local-part at --local-domains; testing)
 spool.rs       durable queue: SpoolWriter, SpoolQueue, PayloadEncryptor, SpoolMeta
   spool/disk.rs       DiskSpool
@@ -155,6 +163,7 @@ limit.rs       per-source-IP limits (re-exports its three modules)
   limit/probe.rs      ProbeLimits: refused recipients
   limit/failure.rs    FailureLimiter, and the AUTH failure limits
 fsutil.rs      file modes, owned directories
+reload.rs      Reloadable: the snapshot swap the SIGHUP reloads share
 testutil.rs    test helpers (mock resolvers, in-memory stores), also for
                mailserv's tests through the `test-util` feature
 ```
@@ -164,8 +173,11 @@ testutil.rs    test helpers (mock resolvers, in-memory stores), also for
 ## 3. Protocol versus policy
 
 The `smtp` crate owns *what SMTP is*: verbs, states, sequencing, framing.
-Every decision is delegated to the `SmtpSession` trait, which `mailserv`
-implements as `UserSession`:
+`smtp::Conversation` drives one connection: it owns the session, the
+state machine's state and the `Limits` (line caps, the per-read time), and
+nothing a session implements can change the protocol. Every decision is
+delegated to the `SmtpSession` trait, which `mx` implements as
+`UserSession`; the trait has only policy hooks:
 
 ```rust
 pub trait SmtpSession {
@@ -187,8 +199,11 @@ The verdict binds the state machine:
 
 - `Accept`: the command succeeds, and the state advances where the protocol
   allows (HELO → Ready, DATA → Data).
-- `Reject` / `Tempfail` (5xx/4xx): **the state does not advance**. A client
-  that ignores a `550` to HELO still can't reach MAIL.
+- `Refuse` (a 4xx or 5xx): **the state does not advance**. A client
+  that ignores a `550` to HELO still can't reach MAIL. Whether the client
+  may retry is the reply's code, so there is no separate label to
+  disagree with it.
+- `Close` (a `421` to MAIL or RCPT): refuse and end the session.
 - `Upgrade`: STARTTLS. The loop writes the `220` and returns
   `EndReason::TlsHandshake`; the driver does the handshake and resumes the
   loop over TLS.
@@ -196,10 +211,21 @@ The verdict binds the state machine:
   `SmtpState::Auth(return_to)` and feeds lines to `auth_line` until a final
   verdict, or until the client sends `*`.
 
-`SessionState` (the state plus a `greeted` flag) is owned by the connection
-driver, so it survives the STARTTLS pause. `run()` is generic over the
-stream, so the same loop serves TCP, TLS and in-memory test duplexes. A
-small `TestSession` drives the whole state machine with no policy at all.
+The `Conversation` keeps the state (and whether the banner was sent)
+across the STARTTLS pause: the driver does the handshake, calls
+`Conversation::tls_established` (which tells the session and restarts the
+protocol in Idle, RFC 3207 §4.2), and runs it again over the TLS stream.
+`run()` is generic over the stream, so the same loop serves TCP, TLS and
+in-memory test duplexes. `smtp::server::step` applies one line without
+I/O, so a policy's tests can drive the machine directly.
+
+Every reply is an `smtp::Reply`: a code and its text (enhanced status code
+included, lines joined with `\n`). Its class (2xx to 5xx) comes from the
+code, and it writes its own wire form: the `code-`/`code ` line prefixes
+and CRLFs, with any `\r` in the text dropped, so text built from
+client-supplied values can't end a line early. Fixed replies are `const`s:
+the ones the protocol sends itself (and `250 Ok`, the `354`) in
+`smtp::reply`, the policy's in `mx/src/session/replies.rs`.
 
 The server never builds a session itself. `Server::run` takes a closure,
 `Fn(smtp::Connection) -> S` for any `S: SmtpSession`, and calls it in each
@@ -217,9 +243,12 @@ between `Startup::prepare` and `Startup::drop_privileges`: `load_auth` reads
 the credentials file, and `prepare_storage` has the server create the spool
 and maildir directories for the service user (`Startup::create_owned_dirs`).
 SIGHUP runs whatever hooks `main` registers with `Server::on_reload`; the
-stock one (`credentials_reloader`) reloads the credentials. `SmtpSession::closed` is
-called when the protocol loop ends (`UserSession` writes the session record
-there).
+stock ones reload the credentials and sender grants
+(`credentials_reloader`) and the authority file (the hook
+`authority_from_config` returns). `SmtpSession::closed` is
+called once when the connection ends, however it ends, a failed TLS
+handshake included (`UserSession` writes the session record there, so
+every admitted connection has exactly one).
 
 ---
 
@@ -267,8 +296,8 @@ later, only stops a task stuck in a handshake or a write.
   `shutdown-grace-ms`, or on a second signal.
 
 **SIGHUP** runs the reload hooks given to `Server::on_reload`; the stock
-`main` registers one that reloads the credentials file (§10). It never stops
-the server.
+`main` registers two: the credentials and sender grants (§10) and the
+recipient authority (§7). It never stops the server (reload policy: §12).
 
 ### 4.1 Framing
 
@@ -410,11 +439,16 @@ How the ordering is constrained:
     §6.1), like an `include:` of one.
   - Macros are expanded per RFC 7208 §7.
   - A whole evaluation has a 20 s deadline (`EVALUATION_DEADLINE`).
-  - DNS goes through the `SpfResolver` trait (TXT, A, MX, PTR), whose
-    lookups return `dns::Lookup`: found, absent (NXDOMAIN, no records,
-    an invalid name) or a temporary error, matched exhaustively, so no
+  - `a` and `mx` match the peer's address family: A records for an IPv4
+    peer, AAAA for an IPv6 one (RFC 7208 §5.3). `ptr` matches IPv4 peers
+    only.
+  - DNS goes through the `dns::Resolver` trait (TXT, A, AAAA, MX, PTR),
+    which DMARC discovery and the DKIM key fetch use too. Its lookups
+    return `dns::Lookup`: found, absent (NXDOMAIN, no records, an
+    invalid name) or a temporary error, matched exhaustively, so no
     lookup can mistake a SERVFAIL for "no record". Production uses the
-    shared DoT client; tests use fixture mocks.
+    shared DoT client (`DnsClient` implements the trait); tests use
+    fixture resolvers.
 - **Results.** Fail and PermError reject at MAIL. TempError → `451`. Pass,
   Neutral, SoftFail and None are accepted and recorded for DMARC.
 
@@ -503,8 +537,11 @@ How the ordering is constrained:
 
 ## 7. Recipient authority
 
-The `RecipientResolver` trait is consulted at RCPT, on the blocking pool
-with a 5 s timeout. It answers `NotHosted` (`550 5.7.1`),
+The `RecipientResolver` trait is consulted at RCPT with a 5 s timeout.
+`resolve` is asynchronous (a boxed `Send` future, `ResolveFuture`, like
+the sink's), so a network authority awaits its client instead of holding
+a thread; `FileAuthority` looks up in memory (its file is read only at
+startup and on SIGHUP). It answers `NotHosted` (`550 5.7.1`),
 `Accept(Recipient)`, or `Refuse { mode, reason }` (`550 5.1.1`, the same
 reply for every reason, so addresses can't be enumerated from the reply
 text). If the authority can't answer: `451`.
@@ -522,10 +559,11 @@ A `Recipient` carries:
 All of this travels with the message in the spool metadata (`SpoolRcpt`).
 
 - **`FileAuthority`** is the production implementation: a strict JSON
-  schema (unknown fields rejected), hot-reloaded when the file's mtime or
-  size changes.
-  - A bad publish keeps the last good snapshot in force and logs at `error`.
-    The failed version is remembered, so it isn't re-parsed on every RCPT.
+  schema (unknown fields rejected), re-read on SIGHUP
+  (`FileAuthority::reload`, on the blocking pool). Lookups are in memory
+  and never touch the file.
+  - A bad publish is refused: the current policy stays in force, and the
+    reload logs at `error` (the policy is then stale).
   - Domain modes:
     - `reject`: listed, unexpired mailboxes only;
     - `catch-all`: unknown addresses go to a designated inbox;
@@ -772,8 +810,9 @@ users produce a startup warning.
   - an unknown login is checked against a dummy hash with the same
     parameters, and the argon2 comparison is constant-time, so timing
     reveals neither whether a login exists nor how close a guess was.
-- **Grants.** `--auth-senders` (`auth.rs`, `SenderGrants`) maps each login to
-  exact addresses and `@domain` grants.
+- **Grants.** The grants file, `--auth-senders-file` (`auth/grants.rs`,
+  `SenderGrants`), maps each login to exact addresses and `@domain`
+  grants, one `user=grant|grant` line per login.
   - An authenticated `MAIL FROM` must be granted, or the reply is `553
     5.7.1`; the null sender is always refused.
   - Every `From:` author must be granted, or the reply is `550 5.7.1`.
@@ -781,7 +820,11 @@ users produce a startup warning.
     whole-domain grant.
   - A login without grants can authenticate but can't send. A grant for a
     login without credentials is a startup error.
-  - Grants come from `--auth-senders` and change only on restart.
+  - The grants file is read with the credentials file, at startup and on
+    SIGHUP, into one `Logins` value, so a check never sees the grants of
+    one load with the credentials of another. A broken grants file fails
+    the reload like a broken credentials file. The old inline
+    `auth-senders` key is a startup error.
 - **Exemptions.** Authenticated sessions skip SPF and are exempt from DMARC
   rejection. Both apply only after the grant checks pass, so being
   authenticated never means "may use any From".
@@ -837,8 +880,8 @@ the field before it, so a continuation after it belongs to no field.
 - **Privileges.** Started as root, mailserv:
   1. binds the port;
   2. reads the TLS key and resolver CA (the server), then the AUTH
-     credentials file (`load_auth` in `main`; a SIGHUP reload later reads
-     it again, as the service user);
+     credentials and sender grants files (`load_auth` in `main`; a SIGHUP
+     reload later reads them again, as the service user);
   3. creates missing storage directories owned by `--user`
      (`prepare_storage` in `main`, through `Startup::create_owned_dirs`);
   4. drops supplementary groups, gid and uid, and verifies that root can't
@@ -847,14 +890,23 @@ the field before it, so a continuation after it belongs to no field.
      connections.
 
   Root without `--user` is refused.
+- **Reloading.** Every file the policy reads at runtime (the credentials,
+  the sender grants, the authority) is re-read on **SIGHUP** and only
+  then; nothing polls. Each reload runs on the blocking pool, so the
+  accept loop never waits, and swaps its value whole
+  (`mx::reload::Reloadable`): a lookup sees one load or the next, never
+  half of each. A reload that fails changes nothing and logs at `error`.
+  Not reloaded (restart needed): the TLS certificate and the `--config`
+  settings.
 - **Logging.** bunyan JSON on stdout, filtered by `RUST_LOG` (default
   `info`). Bodies are never logged, and the per-line `recv_data` span is at
   `trace`. The accept loop survives transient errors (log and back off), and
   every connection task's outcome is logged.
 - **Testing.** The suite has four layers:
   1. **unit**, per crate;
-  2. **protocol**, driving the state machine through `handler`;
-  3. **framing**, running `run()` over in-memory duplexes;
+  2. **protocol**, driving the state machine through `smtp::server::step`;
+  3. **framing**, running `Conversation::run` over in-memory duplexes
+     (with tiny `Limits` for the overflow cases);
   4. **integration**, with a real rustls client against the real driver
      over loopback.
 
@@ -873,8 +925,8 @@ the field before it, so a continuation after it belongs to no field.
   Every DNS-backed test uses a local mock DoT resolver on loopback
   (`testutil::spawn_mock_resolver` in `mailserv`; the integration tests'
   one answers NXDOMAIN, as the real DNS does for the `.test` and
-  `.example` names they use). The suite needs no network beyond loopback;
-  only one `#[ignore]`d test fetches a live DKIM key.
+  `.example` names they use), and the SPF, DMARC and DKIM unit tests use
+  fixture resolvers. The suite needs no network beyond loopback.
 
 ---
 
@@ -896,7 +948,7 @@ The Plan column is the section of [PLAN.md](PLAN.md) that tracks the fix.
 
 | Gap | Impact | Plan |
 |---|---|---|
-| SPF `a`/`mx` don't query AAAA | IPv6 senders authorised only that way fail SPF | §6 |
+| SPF `ptr` doesn't match IPv6 peers (no `ip6.arpa` lookup) | IPv6 senders authorised only by `ptr`, which RFC 7208 §5.5 says not to use, fail SPF | §6 |
 | `quarantine` is delivered as normal mail | Out of V1 scope by decision | — |
 
 ### What users are shown
@@ -927,7 +979,6 @@ The Plan column is the section of [PLAN.md](PLAN.md) that tracks the fix.
 
 | Gap | Impact | Plan |
 |---|---|---|
-| `--auth-senders` grants are read only at startup | Changing what a login may send as needs a restart (revoking the login itself doesn't) | §6 |
 | Submitted mail can only go to hosted recipients | No outbound relay; not a full MSA | §6 |
 
 Inside `mailparse`, one module per concern (all re-exported at the root):

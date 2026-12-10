@@ -3,7 +3,7 @@
 //!
 //! AUTH proves *who* the client is. This module answers the separate
 //! question of *what that identity may claim*: each login maps to a set of
-//! exact addresses and whole domains (`--auth-senders`). The SPF skip and
+//! exact addresses and whole domains (`--auth-senders-file`). The SPF skip and
 //! the DMARC-rejection exemption that authenticated sessions get are only
 //! safe because every `MAIL FROM` and every `From:` author of an
 //! authenticated session is checked against that set first, so being
@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,6 +31,7 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHashString, PasswordVerifier};
 
 use crate::limit::{AUTH_FAILURE_WINDOW, AUTH_FAILURES_PER_IP, FailureLimiter};
+use crate::reload::Reloadable;
 
 mod grants;
 mod password;
@@ -83,14 +84,13 @@ struct Logins {
 
 impl Logins {
     /// Build from the contents of a credentials file, `credentials`, and
-    /// the `--auth-senders` spec `senders_spec`.
+    /// the sender grants `senders`.
     ///
     /// The credentials format is one `user:hash` per line, where `hash`
     /// is an argon2id PHC string (`$argon2id$v=19$m=...,t=...,p=...$salt$
     /// hash`, as printed by `mailserv hash-password`). The user and hash
     /// are trimmed. Blank lines and lines starting with `#` (after leading
-    /// whitespace) are ignored. `senders_spec` is the [`SenderGrants`]
-    /// spec; `None` or a blank spec means no login has any grants.
+    /// whitespace) are ignored.
     ///
     /// With `strict`, a grant for a login that isn't in the file is an
     /// error (at startup it's almost always a typo, and ignoring it would
@@ -105,10 +105,10 @@ impl Logins {
     ///
     /// A line without a `:`, an empty user, a value that is not an
     /// argon2id PHC string (including a plaintext password), a user listed
-    /// twice, no users at all, any [`SenderGrants::parse`] error, or (with
-    /// `strict`) a grant for a login that has no credentials. Errors name
-    /// the line number, never the value.
-    fn parse(credentials: &str, senders_spec: Option<&str>, strict: bool) -> Result<Self> {
+    /// twice, no users at all, or (with `strict`) a grant for a login
+    /// that has no credentials. Errors name the line number, never the
+    /// value.
+    fn parse(credentials: &str, senders: SenderGrants, strict: bool) -> Result<Self> {
         let mut hashes: HashMap<String, PasswordHashString> = HashMap::new();
         let mut first: Option<PasswordHashString> = None;
         for (index, line) in credentials.lines().enumerate() {
@@ -137,14 +137,10 @@ impl Logins {
         let Some(first) = first else {
             bail!("no users defined");
         };
-        let senders = match senders_spec {
-            Some(spec) if !spec.trim().is_empty() => SenderGrants::parse(spec)?,
-            _ => SenderGrants::default(),
-        };
         if strict {
             for user in senders.users() {
                 if !hashes.contains_key(user) {
-                    bail!("--auth-senders names {user:?}, which has no credentials");
+                    bail!("the sender grants name {user:?}, which has no credentials");
                 }
             }
         }
@@ -172,14 +168,16 @@ impl Logins {
         users
     }
 
-    /// Read and parse the credentials file at `path` with the grants spec
-    /// `senders_spec`; `strict` as in [`Logins::parse`].
+    /// Read and parse the credentials file at `path` and the sender
+    /// grants file at `senders_path` (none: no login has grants);
+    /// `strict` as in [`Logins::parse`].
     ///
     /// # Errors
     ///
-    /// The file is accessible to other users or can't be read, or
-    /// [`Logins::parse`] fails; the message names the file.
-    fn load(path: &Path, senders_spec: Option<&str>, strict: bool) -> Result<Self> {
+    /// The credentials file is accessible to other users, either file
+    /// can't be read, [`SenderGrants::parse`] or [`Logins::parse`] fails;
+    /// the message names the file.
+    fn load(path: &Path, senders_path: Option<&Path>, strict: bool) -> Result<Self> {
         if let Some(bits) = crate::fsutil::shared_bits(path)
             && bits & 0o007 != 0
         {
@@ -189,9 +187,20 @@ impl Logins {
                 path.display()
             );
         }
+        let senders = match senders_path {
+            Some(senders_path) => {
+                let text = std::fs::read_to_string(senders_path).with_context(|| {
+                    format!("cannot read sender grants file {}", senders_path.display())
+                })?;
+                SenderGrants::parse(&text).with_context(|| {
+                    format!("invalid sender grants file {}", senders_path.display())
+                })?
+            }
+            None => SenderGrants::default(),
+        };
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read credentials file {}", path.display()))?;
-        Self::parse(&text, senders_spec, strict)
+        Self::parse(&text, senders, strict)
             .with_context(|| format!("invalid credentials file {}", path.display()))
     }
 }
@@ -205,7 +214,7 @@ pub struct ReloadSummary {
     pub removed: Vec<String>,
     /// Logins added by this reload, sorted.
     pub added: Vec<String>,
-    /// Logins with `--auth-senders` grants but no credentials (revoked
+    /// Logins with sender grants but no credentials (revoked
     /// logins whose grants are now inert), sorted.
     pub orphaned_grants: Vec<String>,
 }
@@ -219,11 +228,11 @@ pub struct ReloadSummary {
 /// per-IP failure counts and the check slots carry over.
 pub struct AuthConfig {
     /// The current logins.
-    logins: RwLock<Arc<Logins>>,
+    logins: Reloadable<Logins>,
     /// The credentials file, when loaded from one (reload needs it).
     path: Option<PathBuf>,
-    /// The `--auth-senders` spec, re-applied to each reloaded file.
-    senders_spec: Option<String>,
+    /// The sender grants file, re-read with the credentials.
+    senders_path: Option<PathBuf>,
     /// Failed attempts per source IP.
     failures: FailureLimiter,
     /// Bounds concurrent hash checks to the number of CPUs, so AUTH
@@ -237,6 +246,7 @@ impl std::fmt::Debug for AuthConfig {
         let logins = self.current();
         f.debug_struct("AuthConfig")
             .field("path", &self.path)
+            .field("senders_path", &self.senders_path)
             .field("users", &logins.credentials.len())
             .field("senders", &logins.senders)
             .finish_non_exhaustive()
@@ -244,9 +254,10 @@ impl std::fmt::Debug for AuthConfig {
 }
 
 impl AuthConfig {
-    /// Load the credentials file at `path` and combine it with the
-    /// `--auth-senders` spec `senders_spec` (see `Logins::parse` for both
-    /// formats). The path and spec are kept for [`AuthConfig::reload`].
+    /// Load the credentials file at `path` and the sender grants file at
+    /// `senders_path` (see `Logins::parse` and [`SenderGrants`] for the
+    /// formats; none: no login may send). Both paths are kept for
+    /// [`AuthConfig::reload`].
     ///
     /// The file must not be accessible to "other" users. Group access is
     /// allowed: `root:<service group> 0640` lets the service user re-read
@@ -254,38 +265,43 @@ impl AuthConfig {
     ///
     /// # Errors
     ///
-    /// The file can't be read, is accessible to other users, or fails
-    /// `Logins::parse` (strictly: a grant must name a login).
-    pub fn load(path: &Path, senders_spec: Option<&str>) -> Result<Self> {
-        let logins = Logins::load(path, senders_spec, true)?;
+    /// A file can't be read, the credentials file is accessible to other
+    /// users, or either fails to parse (strictly: a grant must name a
+    /// login).
+    pub fn load(path: &Path, senders_path: Option<&Path>) -> Result<Self> {
+        let logins = Logins::load(path, senders_path, true)?;
         Ok(Self::with_logins(
             logins,
             Some(path.to_path_buf()),
-            senders_spec,
+            senders_path.map(Path::to_path_buf),
         ))
     }
 
     /// Build from the contents of a credentials file, `credentials`, and
-    /// the `--auth-senders` spec `senders_spec` (test helper). Such a
-    /// configuration has no file, so it can't be reloaded.
+    /// of a sender grants file, `senders` (test helper). Such a
+    /// configuration has no files, so it can't be reloaded.
     ///
     /// # Errors
     ///
-    /// As `Logins::parse`, strictly.
+    /// As [`SenderGrants::parse`] and `Logins::parse`, strictly.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn from_credentials(credentials: &str, senders_spec: Option<&str>) -> Result<Self> {
-        let logins = Logins::parse(credentials, senders_spec, true)?;
-        Ok(Self::with_logins(logins, None, senders_spec))
+    pub fn from_credentials(credentials: &str, senders: Option<&str>) -> Result<Self> {
+        let senders = senders
+            .map(SenderGrants::parse)
+            .transpose()?
+            .unwrap_or_default();
+        let logins = Logins::parse(credentials, senders, true)?;
+        Ok(Self::with_logins(logins, None, None))
     }
 
-    /// Wrap `logins`, loaded from `path` with `senders_spec`, with fresh
+    /// Wrap `logins`, loaded from `path` and `senders_path`, with fresh
     /// failure counts and check slots.
-    fn with_logins(logins: Logins, path: Option<PathBuf>, senders_spec: Option<&str>) -> Self {
+    fn with_logins(logins: Logins, path: Option<PathBuf>, senders_path: Option<PathBuf>) -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         AuthConfig {
-            logins: RwLock::new(Arc::new(logins)),
+            logins: Reloadable::new(logins),
             path,
-            senders_spec: senders_spec.map(str::to_string),
+            senders_path,
             failures: FailureLimiter::new(AUTH_FAILURES_PER_IP, AUTH_FAILURE_WINDOW),
             checks: tokio::sync::Semaphore::new(cpus),
         }
@@ -293,14 +309,12 @@ impl AuthConfig {
 
     /// Returns the current logins.
     fn current(&self) -> Arc<Logins> {
-        // A poisoned lock still holds a complete snapshot (the writer only
-        // swaps an Arc).
-        Arc::clone(&crate::locks::read(&self.logins))
+        self.logins.current()
     }
 
-    /// Re-read the credentials file and re-apply the `--auth-senders`
-    /// spec, replacing the logins at once. Blocking (file I/O and one
-    /// argon2 hash); call it from the blocking pool.
+    /// Re-read the credentials file and the sender grants file,
+    /// replacing the logins and their grants at once. Blocking (file I/O
+    /// and one argon2 hash); call it from the blocking pool.
     ///
     /// Sessions that already authenticated stay authenticated, but a
     /// removed login can no longer send ([`AuthConfig::permits`]), and new
@@ -321,7 +335,7 @@ impl AuthConfig {
         let Some(path) = &self.path else {
             bail!("these credentials were not loaded from a file");
         };
-        let new = Logins::load(path, self.senders_spec.as_deref(), false)?;
+        let new = Logins::load(path, self.senders_path.as_deref(), false)?;
         let old = self.current();
         let mut removed: Vec<String> = old
             .credentials
@@ -339,7 +353,7 @@ impl AuthConfig {
         added.sort_unstable();
         let users = new.credentials.len();
         let orphaned_grants = new.orphaned_grants();
-        *crate::locks::write(&self.logins) = Arc::new(new);
+        self.logins.replace(new);
         Ok(ReloadSummary {
             users,
             removed,
@@ -477,8 +491,8 @@ mod tests {
     use super::*;
     use argon2::{Algorithm, Params, Version};
 
-    /// Logins alice, bob and carol (password `pw`) with the grants spec
-    /// `senders`.
+    /// Logins alice, bob and carol (password `pw`) with the grants file
+    /// text `senders`.
     fn cfg(senders: &str) -> AuthConfig {
         let creds = test_credentials(&[("alice", "pw"), ("bob", "pw"), ("carol", "pw")]);
         AuthConfig::from_credentials(&creds, Some(senders)).unwrap()
@@ -486,7 +500,8 @@ mod tests {
 
     #[test]
     fn grants_cover_addresses_and_domains() {
-        let c = cfg("alice=alice@example.org|@Example.NET.,bob=bob@example.org");
+        let c =
+            cfg("# grants\n alice = alice@example.org|@Example.NET.\r\n\nbob=bob@example.org\n");
         let g = &c;
         assert!(g.permits("alice", "alice", "example.org"));
         assert!(g.permits("alice", "ALICE", "EXAMPLE.org."));
@@ -507,14 +522,14 @@ mod tests {
     }
 
     #[test]
-    fn no_senders_spec_means_no_one_may_send() {
+    fn no_grants_file_means_no_one_may_send() {
         let c = AuthConfig::from_credentials(&test_credentials(&[("alice", "pw")]), None).unwrap();
         assert!(!c.permits("alice", "alice", "example.org"));
         assert_eq!(c.users_without_grants(), vec!["alice"]);
     }
 
     #[test]
-    fn bad_specs_are_startup_errors() {
+    fn bad_grants_are_startup_errors() {
         let creds = test_credentials(&[("alice", "pw")]);
         for bad in [
             "alice",
@@ -525,7 +540,8 @@ mod tests {
             "alice=a@bad domain",
             "alice=a@ex..ample",
             "alice=a@example.org..",
-            "alice=a@example.org,alice=@example.net",
+            "alice=a@example.org\nalice=@example.net",
+            "alice=a@example.org,bob=@example.net",
         ] {
             assert!(
                 AuthConfig::from_credentials(&creds, Some(bad)).is_err(),
@@ -713,9 +729,11 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         };
         write(test_credentials(&[("alice", "pw"), ("bob", "pw")]));
-        let c =
-            Arc::new(AuthConfig::load(&path, Some("alice=@example.org,bob=@example.org")).unwrap());
+        let grants = dir.path().join("senders");
+        std::fs::write(&grants, "alice=@example.org\nbob=@example.org\n").unwrap();
+        let c = Arc::new(AuthConfig::load(&path, Some(&grants)).unwrap());
         assert!(c.permits("bob", "b", "example.org"));
+        assert!(!c.permits("alice", "a", "example.net"));
 
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
         for _ in 0..AUTH_FAILURES_PER_IP {
@@ -741,6 +759,26 @@ mod tests {
         assert!(c.verify("carol", "pw"));
         assert!(c.verify("alice", "new") && !c.verify("alice", "pw"));
         assert!(c.permits("alice", "a", "example.org"));
+        assert!(!c.permits("carol", "c", "example.org"), "no grant yet");
+
+        // The grants file reloads with the credentials.
+        std::fs::write(
+            &grants,
+            "alice=@example.org|@example.net\ncarol=carol@example.org\n",
+        )
+        .unwrap();
+        assert!(c.reload().unwrap().orphaned_grants.is_empty());
+        assert!(c.permits("alice", "a", "example.net"));
+        assert!(c.permits("carol", "carol", "example.org"));
+        // A broken grants file is refused like a broken credentials file.
+        std::fs::write(&grants, "carol=carol\n").unwrap();
+        let err = format!("{:#}", c.reload().unwrap_err());
+        assert!(err.contains("invalid sender grants file"), "{err}");
+        assert!(err.contains("line 1"), "{err}");
+        assert!(c.permits("carol", "carol", "example.org"), "kept");
+        std::fs::write(&grants, "alice=@example.org\n").unwrap();
+        c.reload().unwrap();
+
         assert_eq!(
             c.check(ip, "carol", "pw").await,
             AuthCheck::Blocked,

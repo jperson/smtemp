@@ -59,11 +59,13 @@ async fn main() -> Result<()> {
     let maildir = Arc::new(mx::MaildirSink::open(&config.mx.maildir_dir)?);
     mx::sink::spawn_debris_sweep(Arc::clone(&maildir));
     // The drain starts with the stores, over this spool into this sink.
-    let stores = mailserv::Stores::start(mailserv::authority_from_config(&config)?, spool, maildir);
+    let (authority, reload_authority) = mailserv::authority_from_config(&config)?;
+    let stores = mailserv::Stores::start(authority, spool, maildir);
     let cfg = Arc::new(mailserv::mx_session_config(&config, &server, stores, auth));
 
     server
         .on_reload(reload_credentials)
+        .on_reload(reload_authority)
         .run(move |connection| mx::UserSession::new(connection, Arc::clone(&cfg)))
         .await
 }

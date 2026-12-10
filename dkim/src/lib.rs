@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-use dns::DnsClient;
+use dns::Resolver;
 
 use mailparse::{RawHeader, RawMessage, is_fws, is_wsp, parse_raw_message, trim_fws};
 
@@ -160,7 +160,43 @@ pub use verify::*;
 /// share.
 #[cfg(test)]
 mod fixtures {
+    use dns::{Lookup, Resolver};
     use mailparse::parse_raw_message;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// A resolver with fixed TXT answers by name; every other name, and
+    /// every other record type, is absent. `failing` makes every TXT
+    /// lookup a temporary error.
+    #[derive(Default)]
+    pub(crate) struct TxtFixture {
+        pub(crate) txt: HashMap<String, Vec<String>>,
+        pub(crate) failing: bool,
+    }
+
+    impl Resolver for TxtFixture {
+        async fn txt(&self, domain: &str) -> Lookup<String> {
+            if self.failing {
+                return Lookup::TempError("SERVFAIL".into());
+            }
+            match self.txt.get(domain) {
+                Some(txts) => Lookup::Found(txts.clone()),
+                None => Lookup::Absent,
+            }
+        }
+        async fn a(&self, _: &str) -> Lookup<Ipv4Addr> {
+            Lookup::Absent
+        }
+        async fn aaaa(&self, _: &str) -> Lookup<Ipv6Addr> {
+            Lookup::Absent
+        }
+        async fn mx(&self, _: &str) -> Lookup<(u16, String)> {
+            Lookup::Absent
+        }
+        async fn ptr(&self, _: &str) -> Lookup<String> {
+            Lookup::Absent
+        }
+    }
 
     // A real-world-style signed message (trimmed from an actual received
     // mail). The bh= tag below is the hash of this fixture's body

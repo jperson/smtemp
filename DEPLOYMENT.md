@@ -63,7 +63,7 @@ Each is contained by a step below and fixed in code later (PLAN.md).
 | Malformed SPF records are PermError, as RFC 7208 requires; the Public Suffix List is a snapshot | Mail from a domain with a broken record gets a permanent `550`; a second-level registry zone newer than the snapshot is one organization to relaxed alignment (its registrants pass each other's DMARC); under an unknown TLD only exact matches align | G2 daily review of permanent rejections; H7 refresh | PLAN §2.4.3 |
 | Display-name warnings are a header that mail clients don't show | Users can still be misled by display names | Tell pilot users to check the sender address; the console should surface the warning | PLAN §2.4.4 |
 | Peak memory is about 2× `max-data-bytes` per session during DATA, up to 3× briefly at end of data | Memory exhaustion | B2 sizing, E1 `MemoryMax` | — (sizing) |
-| SPF `a`/`mx` don't query AAAA; per-IP limits are per address | IPv6 senders can fail SPF or escape limits | B4: IPv4-only MX | PLAN §6 |
+| Per-IP limits are per address (no IPv6 /64 aggregation) | IPv6 senders can escape limits | B4: IPv4-only MX | PLAN §6 |
 | No TLS certificate reload | A restart is needed to pick up a renewed certificate | D3 renewal hook | PLAN §6 |
 | Local-parts may contain shell metacharacters (`$`, `` ` ``, `|`, `&` are valid in addresses) | Operator scripts could misbehave on maildir paths | Never pass maildir paths through a shell unquoted | — |
 
@@ -113,9 +113,8 @@ did each one and when in §4.
   Size it to at least 10× the expected daily volume.
   **Check:** `findmnt /var/lib/mailserv` shows its own device.
 - [ ] **B4. IPv4-only MX.** Listen on `0.0.0.0` only and **publish no
-  AAAA record** for the MX host: SPF `a`/`mx` mechanisms don't resolve
-  AAAA, so IPv6 senders authorised only through them would get SPF Fail,
-  and per-IP limits don't aggregate IPv6 /64s.
+  AAAA record** for the MX host: per-IP limits don't aggregate IPv6 /64s,
+  so an IPv6 sender could rotate addresses to escape them.
   **Check:** `dig AAAA mx1.<domain>` returns nothing.
 - [ ] **B5. Firewall.**
   - Inbound: allow `25/tcp` from anywhere, and `22/tcp` from admin
@@ -184,7 +183,7 @@ did each one and when in §4.
   spool-dir   = "/var/lib/mailserv/spool"
   maildir-dir = "/var/lib/mailserv/maildir"
   authority   = "/etc/mailserv/authority.json"  # never run without it
-  # submission-port / submissions-port / auth-users-file / auth-senders:
+  # submission-port / submissions-port / auth-users-file / auth-senders-file:
   # not for the pilot (receive-only V1)
   ```
   **Check:** the startup log has `recipient authority ready` with
@@ -204,11 +203,14 @@ did each one and when in §4.
     implicitly.
   - Keys are lowercase.
   - Publish atomically: write a temporary file in the same directory,
-    then `mv` it over the original (the reload watches mtime and size).
+    then `mv` it over the original, then `systemctl reload mailserv`. The
+    server re-reads the file only on reload (SIGHUP), never on its own.
 
   **Check:** `python3 -m json.tool` (or `jq .`) parses it, and the
-  service starts. After any later edit, the log shows `recipient
-  authority reloaded`, not `authority reload failed`.
+  service starts. After any later edit and reload, the log shows
+  `recipient authority reloaded`, not `authority reload failed` (on
+  failure the previous policy is still in force: fix the file and reload
+  again).
 - [ ] **C3. Environment:** `RUST_LOG=info` (set in the unit file). Don't
   use `debug` in production (volume).
 
@@ -249,7 +251,8 @@ did each one and when in §4.
   User=mailserv
   Group=mailserv
   ExecStart=/usr/local/bin/mailserv --config /etc/mailserv/mailserv.toml
-  # `systemctl reload` re-reads the AUTH credentials file (submission only).
+  # `systemctl reload` re-reads the authority file, and the AUTH credentials
+  # and sender grants files (submission only).
   ExecReload=/bin/kill -HUP $MAINPID
   WorkingDirectory=/var/lib/mailserv
   Environment=RUST_LOG=info
@@ -479,20 +482,19 @@ Not part of the pilot. When it is wanted:
 - Make the credentials file: `mailserv hash-password` per login, one
   `user:hash` line each, owned `root:mailserv` with mode `0640` (the
   service user must read it for reloads; startup warns otherwise). Set
-  `auth-users-file` and `auth-senders` (a login without grants can't
-  send).
+  `auth-users-file` and `auth-senders-file` (one `user=grant|grant` line
+  per login; a login without grants can't send).
 - Set `submission-port = 587` and/or `submissions-port = 465`. Both need
   `tls-cert`/`tls-key`; the startup check refuses them otherwise. AUTH is
   never offered on port 25.
 - Open `587/tcp` and/or `465/tcp` in B5. The systemd unit's
   `CAP_NET_BIND_SERVICE` already covers them.
-- To add, change or revoke a login: edit the file (write a temporary file
-  and `mv` it into place), run `systemctl reload mailserv`, and confirm
+- To add, change or revoke a login, or change its grants: edit the file
+  (write a temporary file and `mv` it into place), run `systemctl reload mailserv`, and confirm
   `credentials reloaded` with the expected `added`/`removed` in the log. On
   `credentials reload failed` the previous logins are still in force: fix
   the file and reload again. A revoked login can't authenticate or send,
-  even on a session that is already open. Changing `auth-senders` grants
-  still needs a restart.
+  even on a session that is already open.
 - **Check:** `openssl s_client -connect mx1.<domain>:465 -quiet` then
   `EHLO x` lists `AUTH PLAIN LOGIN`; on port 25 after STARTTLS it
   doesn't, and `AUTH PLAIN` gets `502`; on 587, `MAIL FROM` before AUTH

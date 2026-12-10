@@ -1,7 +1,13 @@
 //! The stock composition: how `main` configures the built-in policy
 //! ([`UserSession`](mx::UserSession)) from the configuration: the
 //! privileged steps ([`load_auth`], [`prepare_storage`]), the stores, the
-//! session settings, and the SIGHUP credentials reload.
+//! session settings, and the SIGHUP reloads (credentials and sender grants,
+//! [`credentials_reloader`]; the recipient authority, from
+//! [`authority_from_config`]).
+//!
+//! Reload policy: every file the policy reads at runtime is re-read on
+//! `SIGHUP` and only then, each as one swap ([`mx::reload::Reloadable`]).
+//! A reload that fails changes nothing and is logged at `error`.
 //!
 //! Nothing here is required, and the server knows nothing of it. A
 //! custom `main` can call these, swap any part (another sink, another
@@ -142,10 +148,21 @@ pub fn mx_session_config(
 /// static fallback (testing only) for the server's `domain` plus
 /// `local-domains`.
 ///
+/// Returns the authority and its SIGHUP hook for [`Server::on_reload`],
+/// which re-reads the file (a failed reload keeps the current policy), or
+/// for the static fallback only logs that there is nothing to reload.
+/// Call it after [`Startup::drop_privileges`], so the file is opened as
+/// the service user that reloads it.
+///
 /// # Errors
 ///
 /// The authority file can't be read or is invalid.
-pub fn authority_from_config(config: &Config) -> Result<Arc<dyn RecipientResolver>> {
+pub fn authority_from_config(
+    config: &Config,
+) -> Result<(
+    Arc<dyn RecipientResolver>,
+    impl Fn() + Send + Sync + 'static,
+)> {
     let mut local_domains: HashSet<String> = match &config.mx.local_domains {
         Some(spec) if !spec.is_empty() => spec
             .split(',')
@@ -156,16 +173,18 @@ pub fn authority_from_config(config: &Config) -> Result<Arc<dyn RecipientResolve
     local_domains.insert(config.server.domain.to_ascii_lowercase());
     let config = &config.mx;
     // The recipient authority: a JSON file when configured — the
-    // console's publishing format, hot-reloaded — otherwise the static
+    // console's publishing format, re-read on SIGHUP — otherwise the static
     // fallback for --local-domains (every local-part accepts).
     if config.authority.is_some() && config.local_domains.is_some() {
         warn!("--local-domains is ignored: the authority file owns the hosted-domain list");
     }
+    let mut file = None;
     let authority: Arc<dyn RecipientResolver> = match &config.authority {
         Some(path) => {
-            let a = FileAuthority::open(path)?;
+            let a = Arc::new(FileAuthority::open(path)?);
             info!(file = %path, "authority file opened");
-            Arc::new(a)
+            file = Some(Arc::clone(&a));
+            a
         }
         None => {
             let a = StaticAuthority::new(local_domains.iter().cloned().collect::<Vec<_>>());
@@ -181,11 +200,15 @@ pub fn authority_from_config(config: &Config) -> Result<Arc<dyn RecipientResolve
         }
     };
 
-    Ok(authority)
+    let reload = move || match &file {
+        Some(file) => reload_authority(Arc::clone(file)),
+        None => info!("SIGHUP: no authority file configured; nothing to reload"),
+    };
+    Ok((authority, reload))
 }
 
-/// Read the AUTH credentials file and the sender grants the
-/// configuration names (`auth-users-file`, `auth-senders`), or `None`
+/// Read the AUTH credentials file and the sender grants file the
+/// configuration names (`auth-users-file`, `auth-senders-file`), or `None`
 /// when AUTH isn't configured.
 ///
 /// Call it while still privileged, between [`Startup::prepare`] and
@@ -195,22 +218,22 @@ pub fn authority_from_config(config: &Config) -> Result<Arc<dyn RecipientResolve
 /// # Errors
 ///
 /// The credentials file is unreadable or invalid, a grant is invalid, or
-/// `auth-senders` is set without `auth-users-file`.
+/// `auth-senders-file` is set without `auth-users-file`.
 pub fn load_auth(config: &Config) -> Result<Option<Arc<AuthConfig>>> {
     let listeners = &config.server;
     let config = &config.mx;
     let Some(path) = &config.auth_users_file else {
-        if config
-            .auth_senders
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-        {
-            anyhow::bail!("--auth-senders needs --auth-users-file");
+        if config.auth_senders_file.is_some() {
+            anyhow::bail!("--auth-senders-file needs --auth-users-file");
         }
         return Ok(None);
     };
     let path = std::path::Path::new(path);
-    let auth = AuthConfig::load(path, config.auth_senders.as_deref())?;
+    let senders = config
+        .auth_senders_file
+        .as_deref()
+        .map(std::path::Path::new);
+    let auth = AuthConfig::load(path, senders)?;
     info!(
         file = %path.display(),
         "AUTH PLAIN/LOGIN available ({} user(s))",
@@ -227,25 +250,34 @@ pub fn load_auth(config: &Config) -> Result<Option<Arc<AuthConfig>>> {
 }
 
 /// The SIGHUP hook for [`Server::on_reload`] that reloads the credentials
-/// in `auth` (a failed reload keeps the current logins). Without AUTH
-/// configured it only logs that there is nothing to reload.
+/// and sender grants in `auth` (a failed reload keeps the current logins).
+/// Without AUTH configured it only logs that there is nothing to reload.
 ///
 /// Make it after [`Startup::drop_privileges`]: it checks then that the
-/// service user can read the credentials file, and warns now if a reload
-/// would fail rather than at the first revocation.
+/// service user can read both files, and warns now if a reload would fail
+/// rather than at the first revocation.
 pub fn credentials_reloader(
     config: &Config,
     auth: Option<Arc<AuthConfig>>,
 ) -> impl Fn() + Send + Sync + 'static {
-    if let (Some(_), Some(path)) = (&auth, &config.mx.auth_users_file)
-        && std::fs::File::open(path).is_err()
-    {
-        warn!(
-            file = %path,
-            "the credentials file isn't readable after dropping privileges, so SIGHUP \
-             can't reload it (logins change only on restart); make it root:<service group> \
-             mode 0640 to allow reloads"
-        );
+    if auth.is_some() {
+        let files = [
+            ("credentials", &config.mx.auth_users_file),
+            ("sender grants", &config.mx.auth_senders_file),
+        ];
+        for (what, path) in files {
+            if let Some(path) = path
+                && std::fs::File::open(path).is_err()
+            {
+                warn!(
+                    what,
+                    file = %path,
+                    "file isn't readable after dropping privileges, so SIGHUP can't reload \
+                     it (it changes only on restart); make it root:<service group> mode 0640 \
+                     to allow reloads"
+                );
+            }
+        }
     }
     move || match &auth {
         Some(auth) => reload_credentials(Arc::clone(auth)),
@@ -322,7 +354,7 @@ fn log_login_warnings(auth: &AuthConfig) {
     if !unable.is_empty() {
         warn!(
             users = ?unable,
-            "AUTH users without --auth-senders grants can authenticate but not send"
+            "AUTH users without sender grants (auth-senders-file) can authenticate but not send"
         );
     }
     let weak = auth.weak_hash_users();
@@ -335,18 +367,47 @@ fn log_login_warnings(auth: &AuthConfig) {
     }
 }
 
-/// Reload the credentials in `auth` on the blocking pool, in a spawned
-/// task so the accept loop never waits, and log the outcome. A failed
-/// reload keeps the current logins.
-fn reload_credentials(auth: Arc<AuthConfig>) {
+/// Run the blocking reload `work` on the blocking pool, in a spawned
+/// task so the accept loop never waits, and pass its outcome to `report`
+/// (a panic in `work` becomes an error).
+fn spawn_reload<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+    report: impl FnOnce(Result<T>) + Send + 'static,
+) {
     tokio::spawn(async move {
-        let reloaded = tokio::task::spawn_blocking({
-            let auth = Arc::clone(&auth);
-            move || auth.reload()
-        })
-        .await;
-        match reloaded {
-            Ok(Ok(summary)) => {
+        let outcome = tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("reload task failed: {e}")));
+        report(outcome);
+    });
+}
+
+/// Reload the authority `file` ([`spawn_reload`]) and log the outcome. A
+/// failed reload keeps the current policy, which is then stale, so it is
+/// logged at `error`.
+fn reload_authority(file: Arc<FileAuthority>) {
+    let path = file.path().display().to_string();
+    spawn_reload(
+        move || file.reload(),
+        move |outcome| match outcome {
+            Ok(()) => info!(file = %path, "recipient authority reloaded"),
+            Err(e) => error!(
+                file = %path,
+                error = %format!("{e:#}"),
+                "authority reload failed; serving the last good policy (stale)"
+            ),
+        },
+    );
+}
+
+/// Reload the credentials and sender grants in `auth` ([`spawn_reload`])
+/// and log the outcome. A failed reload keeps the current logins.
+fn reload_credentials(auth: Arc<AuthConfig>) {
+    let reloading = Arc::clone(&auth);
+    spawn_reload(
+        move || reloading.reload(),
+        move |outcome| match outcome {
+            Ok(summary) => {
                 info!(
                     users = summary.users,
                     added = ?summary.added,
@@ -356,18 +417,17 @@ fn reload_credentials(auth: Arc<AuthConfig>) {
                 if !summary.orphaned_grants.is_empty() {
                     warn!(
                         users = ?summary.orphaned_grants,
-                        "--auth-senders grants for logins no longer in the credentials file \
-                         are inert; remove them before the next restart (they are a startup error)"
+                        "sender grants for logins no longer in the credentials file are inert; \
+                         remove them before the next restart (they are a startup error)"
                     );
                 }
                 log_login_warnings(&auth);
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 error!(error = %format!("{e:#}"), "credentials reload failed; keeping the current logins");
             }
-            Err(e) => error!(error = %e, "credentials reload panicked; keeping the current logins"),
-        }
-    });
+        },
+    );
 }
 
 /// Fast-path deliveries that may run at once, server-wide, after their

@@ -668,7 +668,8 @@ fn content_disposition<'p>(
     mh: &mut MailHeaders<'p>,
     item: Pair<'p, Rule>,
 ) -> Result<(), MailHeaderError> {
-    // TODO: parse disposition type and parameters
+    // Not parsed: the disposition type and parameters (see
+    // `ContentDisposition`). The server doesn't use the typed view.
     let _ = (mh, item);
     Ok(())
 }

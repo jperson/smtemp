@@ -349,8 +349,8 @@ where
                 // Validated for uniqueness only. RFC 7208 Section 6.2: the
                 // exp lookup does not count against the DNS limits, and it
                 // MUST NOT change the verdict (Section 6.1) — it only
-                // provides an explanation string for a Fail, which this
-                // implementation does not produce yet (TODO).
+                // provides an explanation string for a Fail. Not produced:
+                // a later feature (PLAN.md §6).
                 let _ = m;
             }
             SpfTerm::Modifier(_) => continue,

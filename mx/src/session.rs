@@ -111,23 +111,16 @@ pub(crate) fn log_dns_busy(stage: &str) {
 
 pub(crate) use smtp::ListenerMode;
 
-/// Serialize a [`ListenerMode`] by name in the session record.
-fn serialize_mode<S: serde::Serializer>(mode: &ListenerMode, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(mode.name())
-}
-
 /// One mail transaction (RFC 5321 §3.3): created when MAIL FROM is
 /// accepted, dropped at end of data, RSET (including the reset after an
 /// aborted transfer), a new HELO/EHLO, or STARTTLS. Owning a message's
 /// state in one value means ending the transaction is dropping it: no
 /// field can be forgotten and carried into the next message.
-#[derive(Serialize)]
 pub(crate) struct Transaction {
     /// The envelope sender (brackets removed; `""` for the null sender).
     mail_from: String,
     /// The size the client declared with `MAIL FROM ... SIZE=` (RFC 1870),
     /// checked against each recipient's limit at RCPT time.
-    #[serde(skip)]
     declared_size: Option<u64>,
     /// SPF verdict for the MAIL FROM identity; `None` for authenticated
     /// sessions (SPF skipped).
@@ -137,19 +130,15 @@ pub(crate) struct Transaction {
     /// The size limit: the server's, lowered to the accepted recipients'
     /// domain limit (`max-message-bytes`) when their domain set one. Every
     /// recipient shares it (see `rcpt_to`).
-    #[serde(skip)]
     limit: usize,
     /// The message so far, raw bytes exactly as received (only while
     /// within `limit`).
-    #[serde(skip)]
     data: Vec<u8>,
     /// Bytes of message data received, including any past `limit`.
-    #[serde(skip)]
     received: usize,
     /// The quota of each mailbox the accepted recipients route to that
     /// has one (lowercased mailbox, quota bytes), as checked at RCPT; see
     /// [`UserSession::recheck_quotas_for_size`].
-    #[serde(skip)]
     quotas: Vec<(String, u64)>,
 }
 
@@ -204,20 +193,53 @@ impl Transaction {
     }
 }
 
+/// The session record: what a [`UserSession`] logs when its connection
+/// ends, one JSON object per admitted connection. The envelopes, verdicts
+/// and TLS state, never message content. Log pipelines parse it, so its
+/// keys and their order are fixed (see the test
+/// `the_session_record_has_a_fixed_shape`).
+#[derive(Serialize)]
+struct SessionRecord<'a> {
+    /// The transaction in progress when the connection ended, if any.
+    #[serde(flatten)]
+    txn: Option<TransactionRecord<'a>>,
+    session_id: &'a Uuid,
+    peer: &'a SocketAddr,
+    helo: Option<&'a str>,
+    spf_helo: Option<SpfResult>,
+    dkim: &'a [DkimSummary],
+    message_count: usize,
+    tls_active: bool,
+    starttls_available: bool,
+    authenticated: Option<&'a str>,
+    /// The listener, by name ([`ListenerMode::name`]).
+    mode: &'static str,
+    auth_failures: u32,
+    dmarc: Option<&'a DmarcSummary>,
+    refused_rcpts: u32,
+}
+
+/// The envelope of an unfinished [`Transaction`], in the
+/// [`SessionRecord`].
+#[derive(Serialize)]
+struct TransactionRecord<'a> {
+    mail_from: &'a str,
+    spf_result: Option<SpfResult>,
+    rcpt_to: &'a [spool::SpoolRcpt],
+}
+
 /// The state of one SMTP connection: the [`smtp::SmtpSession`]
 /// implementation that applies this server's policy (HELO and MAIL FROM
 /// SPF, recipient authority, size limits, AUTH, end-of-data DKIM/DMARC,
 /// spooling and fast-path delivery). Borrows the shared
-/// [`SessionConfig`] for its lifetime; serialized fields form the session
-/// log record.
-#[derive(Serialize)]
+/// [`SessionConfig`] for its lifetime. What it logs when the connection
+/// ends is its session record (one JSON object, built by `record`).
 pub struct UserSession {
     /// The mail transaction in progress, from an accepted MAIL FROM to end
     /// of data or RSET; `None` between transactions. Everything that
     /// belongs to one message lives in it, so nothing outlives the message.
-    /// Logged with the session (flattened) when the connection ends
+    /// Its envelope is in the session record when the connection ends
     /// mid-transaction.
-    #[serde(flatten)]
     txn: Option<Transaction>,
 
     /// Unique ID of this connection, for log correlation.
@@ -245,13 +267,11 @@ pub struct UserSession {
     authenticated: Option<String>,
     /// The listener this connection arrived on (set by the driver;
     /// [`ListenerMode::Mx`] by default).
-    #[serde(serialize_with = "serialize_mode")]
     pub(crate) mode: ListenerMode,
     /// Failed AUTH attempts on this connection (capped at
     /// [`auth::MAX_FAILURES_PER_SESSION`]; survives STARTTLS).
     auth_failures: u32,
     /// The AUTH exchange waiting for the client's next line, if any.
-    #[serde(skip_serializing)]
     auth_exchange: Option<AuthExchange>,
     /// Cache of *accepted* resolutions for the transaction in progress,
     /// keyed by lowercased address. Refusals are never cached — every
@@ -261,7 +281,6 @@ pub struct UserSession {
     /// it with every address it has ever been accepted for
     /// (AUDIT_20261126 R3); the next transaction asks the authority again,
     /// which also picks up a mailbox revoked in the meantime.
-    #[serde(skip_serializing)]
     rcpt_cache: HashMap<String, authority::Recipient>,
     /// DMARC verdict of the last completed message, for the session log.
     dmarc: Option<DmarcSummary>,
@@ -271,13 +290,10 @@ pub struct UserSession {
     refused_rcpts: u32,
     /// The shared configuration this session was created from: limits,
     /// the DNS client, AUTH, the authority, the spool and the sink.
-    #[serde(skip_serializing)]
     cfg: Arc<SessionConfig>,
     /// When the connection must end (see `SmtpSession::deadline`).
-    #[serde(skip_serializing)]
     deadline: Option<Instant>,
     /// Graceful-shutdown signal (see `SmtpSession::shutdown_signal`).
-    #[serde(skip_serializing)]
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -630,6 +646,32 @@ impl UserSession {
                 log_spf_error(stage, domain, &e);
                 Ok(e.to_result())
             }
+        }
+    }
+}
+
+impl UserSession {
+    /// Returns the session record for the connection so far.
+    fn record(&self) -> SessionRecord<'_> {
+        SessionRecord {
+            txn: self.txn.as_ref().map(|t| TransactionRecord {
+                mail_from: &t.mail_from,
+                spf_result: t.spf_result,
+                rcpt_to: &t.rcpt_to,
+            }),
+            session_id: &self.session_id,
+            peer: &self.peer,
+            helo: self.helo.as_deref(),
+            spf_helo: self.spf_helo,
+            dkim: &self.dkim,
+            message_count: self.message_count,
+            tls_active: self.tls_active,
+            starttls_available: self.starttls_available,
+            authenticated: self.authenticated.as_deref(),
+            mode: self.mode.name(),
+            auth_failures: self.auth_failures,
+            dmarc: self.dmarc.as_ref(),
+            refused_rcpts: self.refused_rcpts,
         }
     }
 }
@@ -1038,7 +1080,7 @@ impl smtp::SmtpSession for UserSession {
     /// Log the session record: the connection's envelopes, verdicts and
     /// TLS state (never message content).
     async fn closed(&mut self) {
-        match serde_json::to_string(&*self) {
+        match serde_json::to_string(&self.record()) {
             Ok(record) => info!(
                 tls = self.tls_active,
                 messages = self.message_count,
@@ -2881,7 +2923,7 @@ mod tests {
     /// R5 (Medium). Two per-connection accumulators have no bound at all:
     /// `UserSession::dkim` (every signature verdict of every message on the
     /// connection, kept for the session record) and the recipient cache. The
-    /// connection summary is then `serde_json::to_string(&session)`, so a
+    /// connection summary is then the session's serialized record, so a
     /// sender controls the size of one log record — and of the connection's
     /// retained memory — by how many messages it sends.
     #[tokio::test]
@@ -2915,7 +2957,7 @@ mod tests {
             session.t().data = message.to_vec();
             session.end_data().await;
         }
-        let record = serde_json::to_string(&session).unwrap();
+        let record = serde_json::to_string(&session.record()).unwrap();
         assert!(
             session.dkim.len() <= 5 * 100 && record.len() < 64 * 1024,
             "{} dkim verdicts and a {} KB session record from {} messages",
@@ -2980,5 +3022,61 @@ mod tests {
         )
         .into_bytes();
         assert!(session.end_data().await.is_accept());
+    }
+
+    /// The session record's exact shape: its keys, their order and their
+    /// formats are what log pipelines parse, so a change to it should be
+    /// deliberate. A transaction in progress is flattened into the record;
+    /// between transactions its keys are absent.
+    #[tokio::test]
+    async fn the_session_record_has_a_fixed_shape() {
+        let cfg = test_session(spawn_nxdomain_resolver().await);
+        let mut session = UserSession::for_test("192.0.2.7:40000".parse().unwrap(), true, &cfg);
+        session.helo = Some("client.example".into());
+        session.spf_helo = Some(SpfResult::Pass);
+        session.dkim = vec![DkimSummary {
+            domain: "sender.example".into(),
+            selector: "sel".into(),
+            body_hash_ok: true,
+            signature_ok: false,
+            verified: false,
+            error: Some("bad signature".into()),
+            temporary: false,
+        }];
+        session.dmarc = Some(DmarcSummary {
+            from_domain: "sender.example".into(),
+            policy: dmarc::DmarcPolicy::Reject,
+            spf_aligned: true,
+            dkim_aligned: false,
+            pass: true,
+            action: dmarc::Action::Pass,
+        });
+        session.message_count = 1;
+        session.auth_failures = 2;
+        session.refused_rcpts = 3;
+        let id = session.session_id.to_string();
+        let between = format!(
+            r#"{{"session_id":"{id}","peer":"192.0.2.7:40000","helo":"client.example","spf_helo":"pass","dkim":[{{"domain":"sender.example","selector":"sel","body_hash_ok":true,"signature_ok":false,"verified":false,"error":"bad signature","temporary":false}}],"message_count":1,"tls_active":false,"starttls_available":true,"authenticated":null,"mode":"Mx","auth_failures":2,"dmarc":{{"from_domain":"sender.example","policy":"reject","spf_aligned":true,"dkim_aligned":false,"pass":true,"action":"pass"}},"refused_rcpts":3}}"#
+        );
+        assert_eq!(serde_json::to_string(&session.record()).unwrap(), between);
+
+        session.begin("a@sender.example");
+        session.t().spf_result = Some(SpfResult::SoftFail);
+        session.t().add_recipient(
+            spool::SpoolRcpt {
+                address: "B@mail.test".into(),
+                mailbox: "b@mail.test".into(),
+                user: None,
+                public_key: None,
+                key_generation: None,
+            },
+            1024,
+            Some(10),
+        );
+        let during = format!(
+            r#"{{"mail_from":"a@sender.example","spf_result":"softfail","rcpt_to":[{{"address":"B@mail.test","mailbox":"b@mail.test","user":null,"public_key":null,"key_generation":null}}],{}"#,
+            &between[1..]
+        );
+        assert_eq!(serde_json::to_string(&session.record()).unwrap(), during);
     }
 }

@@ -1,9 +1,13 @@
 # PLAN.md — Remaining work
 
-**As of 2026-12-03:** the test suite passes (1 test ignored) with no network
+**As of 2026-12-10:** the test suite passes (none ignored) with no network
 beyond loopback; clippy, fmt, rustdoc and `cargo audit` are clean on Rust
-1.100.0. A 4-hour fuzzing campaign per target with AddressSanitizer
-(2026-11-29) found nothing.
+1.100.0. Dependencies were updated within semver on 2026-12-10 (`cargo
+update`, both lockfiles) for three `serde_json` advisories published
+2026-12-06 (RUSTSEC-2026-0649, -0650, -0659; fixed in 1.0.157) and five
+yanked versions (`serde`, `serde_core`, `serde_derive`, `sha2`,
+`pin-project-lite`); no direct dependency changed. A 4-hour fuzzing
+campaign per target with AddressSanitizer (2026-11-29) found nothing.
 
 This file lists only what is **left to do**. How things work is in
 [DESIGN.md](DESIGN.md) (its §13 describes every current gap), and go-live
@@ -132,7 +136,6 @@ One line per open item; DESIGN.md §13 has the impact of each.
 | The Public Suffix List is a snapshot (a missing second-level registry zone weakens relaxed alignment) | Abuse resistance | §2.4.3 (refresh, DEPLOYMENT.md H7) |
 | Display names without an address, and lookalike characters, aren't checked | What users are shown | §2.4.4 |
 | The display-name warning is a header that mail clients don't show | What users are shown | §2.4.4 (a console UI) |
-| Sender grants read only at startup | Submission and AUTH | §6 |
 | Per-IP limits not aggregated per IPv6 /64; SPF `ptr` ignores IPv6 peers | Abuse resistance; Correctness | §6 (IPv6 readiness) |
 | `quarantine` delivered as normal mail | Correctness and delivery | Out of V1 scope (decided) |
 
